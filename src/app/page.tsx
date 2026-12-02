@@ -156,7 +156,7 @@ export default function Dashboard() {
   }, []);
   const [dailyActivity, setDailyActivity] = useState<Record<string, { activeCalories: number; source?: string }>>({});
   const [glucose, setGlucose] = useState<{
-    current: { value: number; valueMmol: number; trend: string; trendRaw?: number; timestamp: string; isHigh: boolean; isLow: boolean } | null;
+    current: { value: number; valueMmol: number; trend: string; trendRaw?: number; timestamp: string; epoch?: number; isHigh: boolean; isLow: boolean } | null;
     history: { value: number; valueMmol: number; timestamp: string; epoch?: number }[];
     stats: { timeInRange: number; avgGlucose: number; avgMmol: number; estimatedA1c: number; readings: number };
   } | null>(null);
@@ -267,10 +267,12 @@ export default function Dashboard() {
       }
     };
 
+    let lastGlucoseEpoch = 0;   // sensor time of the newest reading we hold
     const refreshGlucose = (force = false) => {
       if (!force && fresh('glucose_cache', 60 * 1000)) return Promise.resolve();
       return fetch('/api/glucose').then(r => r.json()).then(d => {
         if (d.current) {
+          if (typeof d.current.epoch === 'number') lastGlucoseEpoch = d.current.epoch;
           setGlucose(d);
           try { localStorage.setItem('glucose_cache', JSON.stringify(d)); } catch {}
           markFetched('glucose_cache');
@@ -286,13 +288,27 @@ export default function Dashboard() {
     };
 
     refreshAll();
-    // Glucose auto-refresh + clock tick: 30s. The upstream publishes every 60s,
-    // but polling at exactly 60s leaves the phase uncontrolled — we could sit a
-    // full minute behind a value that was already there. 30s halves the
-    // detection delay; the 30s edge cache keeps upstream calls at <=2/min.
-    // Ticking nowTs in the SAME beat keeps IOB decay and the glucose-age warning
-    // in step with the reading.
-    const glucoseInterval = setInterval(() => { setNowTs(Date.now()); refreshGlucose(true); }, 30 * 1000);
+    // Glucose auto-refresh + clock tick, phase-locked to the sensor. LibreLinkUp
+    // publishes a reading every ~60s and it reaches us ~15-35s after it was
+    // taken, so the next one is due at about (reading time + 75s). A fixed 30s
+    // interval sat at a random phase and could trail a value that was already
+    // there by up to 30s (plus the 30s edge cache). Instead: poll right when the
+    // next reading is due, and if it isn't there yet re-check every 10s. The
+    // edge cache still caps upstream calls at <=2/min. If the feed has stalled
+    // (>3 min old) fall back to 30s. Never longer than 30s, because this beat
+    // also ticks nowTs (IOB decay + the glucose-age label).
+    let glucoseTimer: ReturnType<typeof setTimeout>;
+    const scheduleGlucose = () => {
+      const age = lastGlucoseEpoch ? Date.now() - lastGlucoseEpoch : 0;
+      const delay = !lastGlucoseEpoch || age > 3 * 60 * 1000
+        ? 30 * 1000
+        : Math.min(30 * 1000, Math.max(10 * 1000, 75 * 1000 - age));
+      glucoseTimer = setTimeout(() => {
+        setNowTs(Date.now());
+        refreshGlucose(true).finally(scheduleGlucose);
+      }, delay);
+    };
+    scheduleGlucose();
 
     // PWA/native resume: JS timers are suspended while the app is backgrounded,
     // so on return we must both advance the clock (IOB is otherwise stuck at the
@@ -306,7 +322,7 @@ export default function Dashboard() {
     // pageshow fires on bfcache restore where focus/visibilitychange may not.
     window.addEventListener('pageshow', onFocus);
     return () => {
-      clearInterval(glucoseInterval);
+      clearTimeout(glucoseTimer);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('pageshow', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
@@ -999,7 +1015,18 @@ export default function Dashboard() {
 
           {/* Glucose Monitor — Concept 4: Gradient Fill Chart */}
           {glucose?.current && (() => {
-            const { current, history, stats } = glucose;
+            const { current, stats } = glucose;
+            // LibreLinkUp's graph series is 5-min points that trail real time by
+            // 15-20 min. Append the live reading so the line ends at "now" and
+            // agrees with the big number above it.
+            const lastHist = glucose.history[glucose.history.length - 1];
+            const history = current.epoch && (!lastHist?.epoch || current.epoch > lastHist.epoch)
+              ? [...glucose.history, { value: current.value, valueMmol: current.valueMmol, timestamp: current.timestamp, epoch: current.epoch }]
+              : glucose.history;
+            // Age of the reading on screen. Without this a cached or stalled
+            // value looks exactly like a live one.
+            const gAgeMin = current.epoch ? Math.max(0, Math.floor((nowTs - current.epoch) / 60000)) : null;
+            const gStale = gAgeMin !== null && gAgeMin >= 7;
             const gv = current.value;
             const gValColor = (v: number) => v < 80 ? '#ef4444' : v <= 120 ? '#22c55e' : v <= 160 ? '#f59e0b' : '#ef4444';
             const color = gValColor(gv);
@@ -1057,6 +1084,11 @@ export default function Dashboard() {
                     <span className="text-3xl font-black data-value" style={{ color }}>{current.value}</span>
                     <span className="text-[11px] text-white/30">mg/dL</span>
                     <span className="text-3xl font-bold" style={{ color }}>{current.trend}</span>
+                    {gAgeMin !== null && (
+                      <span className={`text-[10px] font-semibold ${gStale ? 'text-red-400' : 'text-white/40'}`}>
+                        {gStale ? `STALE · ${gAgeMin}m ago` : gAgeMin === 0 ? 'now' : `${gAgeMin}m ago`}
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-3">
                     <div className="flex flex-col gap-0.5 text-right">

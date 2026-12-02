@@ -1,14 +1,14 @@
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/firebase';
-import { doc, getDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc, deleteField } from 'firebase/firestore';
 import { createSign } from 'crypto';
 import http2 from 'http2';
 import { checkWidgetKey } from '@/lib/widgetAuth';
 
-// APNs push sender for the glucose Live Activity. Call this on a ~5-min cron
-// (e.g. a Netlify scheduled function or cron-job.org hitting the URL). It reads
-// the latest glucose + insulin summary and pushes an update to the running
-// Live Activity.
+// APNs push sender for the glucose Live Activity. Called every minute by the
+// Netlify scheduled function (netlify/functions/live-push.mjs). It reads the
+// latest glucose + insulin summary and pushes an update to the running Live
+// Activity — or starts/rolls one over via push-to-start when none is alive.
 //
 // Required env (set in Netlify):
 //   APNS_KEY_ID    – the 10-char Key ID of your APNs Auth Key (.p8)
@@ -48,19 +48,37 @@ function apnsJwt(): string {
   return `${header}.${payload}.${sig}`;
 }
 
-interface HistPoint { value: number; timestamp: string; epoch?: number }
+interface HistPoint { value: number; timestamp?: string; epoch?: number }
+// Downsample to `target` points, ALWAYS keeping the newest one. (The old
+// floor(i*step) sampling never picked the last index, so the graph's right edge
+// trailed the real latest point by up to 2 steps — ~10 min on a 6h window.)
 function downsample(history: HistPoint[], target: number): { v: number; t: number }[] {
-  const map = (h: HistPoint) => ({ v: h.value, t: (h.epoch ?? Date.parse(h.timestamp)) || 0 });
+  const map = (h: HistPoint) => ({ v: h.value, t: (h.epoch ?? Date.parse(h.timestamp || '')) || 0 });
   if (history.length <= target) return history.map(map);
-  const step = history.length / target;
+  const last = history.length - 1;
   const out: { v: number; t: number }[] = [];
-  for (let i = 0; i < target; i++) out.push(map(history[Math.floor(i * step)]));
+  for (let i = 0; i < target; i++) out.push(map(history[Math.round((i * last) / (target - 1))]));
   return out;
 }
 
+// iOS ends a Live Activity 8h after it started. We roll it over a little before
+// that (end the old one, push-to-start a fresh one) so the lock screen never
+// sits on a dead, frozen activity.
+const ROLL_AFTER_MS = 7.75 * 3600 * 1000;
+// Don't re-send a push-to-start more often than this while waiting for the new
+// activity's update token (each start creates a new activity on the device).
+const START_COOLDOWN_MS = 60 * 60 * 1000;
+// A reading older than this is shown as stale on the lock screen.
+const STALE_AFTER_SEC = 7 * 60;
+
+// Last reading pushed per update token (best-effort, per warm instance). Lets the
+// every-minute cron skip pushes when LibreLinkUp has nothing new, so we don't
+// spend iOS's high-priority Live Activity budget on identical content.
+let lastPushed: { token: string; epoch: number } | null = null;
+
 // kind 'liveactivity' → updates the Live Activity; 'background' → silent push
 // that wakes the app to refresh the shared cache + reload widgets (Phase 2).
-function sendApns(token: string, body: object, kind: 'liveactivity' | 'background' = 'liveactivity'): Promise<{ status: number; body: string }> {
+function sendApns(token: string, body: object, kind: 'liveactivity' | 'background' = 'liveactivity', expirationSec?: number): Promise<{ status: number; body: string }> {
   const host = process.env.APNS_ENV === 'production'
     ? 'https://api.push.apple.com' : 'https://api.sandbox.push.apple.com';
   const bundle = process.env.APP_BUNDLE_ID!;
@@ -76,6 +94,9 @@ function sendApns(token: string, body: object, kind: 'liveactivity' | 'backgroun
       'apns-topic': isLA ? `${bundle}.push-type.liveactivity` : bundle,
       'apns-push-type': isLA ? 'liveactivity' : 'background',
       'apns-priority': isLA ? '10' : '5',
+      // Don't let APNs queue a glucose value and deliver it late: if the phone
+      // is unreachable past this time, drop it (a newer push will follow).
+      ...(expirationSec ? { 'apns-expiration': String(expirationSec) } : {}),
       'content-type': 'application/json',
     });
     let status = 0;
@@ -113,16 +134,25 @@ export async function GET(req: Request) {
     sendApns(deviceToken, { aps: { 'content-available': 1 } }, 'background').catch(() => {});
   }
 
-  const token = tokSnap.exists() ? (tokSnap.data().updateToken as string | undefined) : undefined;
-  if (!token) return NextResponse.json({ error: 'no live-activity token registered' }, { status: 404 });
+  const tok = tokSnap.exists() ? tokSnap.data() : {};
+  const token = tok.updateToken as string | undefined;
+  const startToken = tok.startToken as string | undefined;
+  const activityStartedAt = (tok.activityStartedAt as number | undefined) ?? 0;
+  const lastStartPushAt = (tok.lastStartPushAt as number | undefined) ?? 0;
+  if (!token && !startToken) return NextResponse.json({ error: 'no live-activity token registered' }, { status: 404 });
   const cur = g?.current;
   if (!cur?.value) return NextResponse.json({ error: 'no glucose' }, { status: 502 });
 
-  // last 6h only, for the mini graph
+  // Last 6h for the mini graph. LibreLinkUp's graph series is 5-min points that
+  // trail real time by 15-20 min, so append the live reading — otherwise the
+  // graph ends well before the number shown next to it.
   const sixHoursAgo = Date.now() - 6 * 3600 * 1000;
   const recent: HistPoint[] = (g.history || []).filter((h: { epoch?: number }) => (h.epoch ?? 0) >= sixHoursAgo);
+  const lastEpoch = recent.length ? (recent[recent.length - 1].epoch ?? 0) : 0;
+  if (cur.epoch > lastEpoch) recent.push({ value: cur.value, epoch: cur.epoch });
 
-  const nowSec = Math.floor(Date.now() / 1000);
+  const now = Date.now();
+  const nowSec = Math.floor(now / 1000);
   const contentState = {
     value: cur.value,
     mmol: cur.valueMmol,
@@ -133,17 +163,66 @@ export async function GET(req: Request) {
     lastDose: ins?.lastDose ?? null, // {units, meal, carbs, glucoseBefore, timestamp}
     history: downsample(recent, 24), // compact 6h graph, ~24 pts
   };
+  // Stale is tied to the READING's age, not to when we pushed: if the sensor or
+  // the feed stalls, the lock screen flags it instead of showing an old number
+  // as if it were current.
+  const staleDate = Math.floor(cur.epoch / 1000) + STALE_AFTER_SEC;
+  const tokensRef = doc(db, 'settings', 'live_activity_tokens');
 
-  const aps = {
-    timestamp: nowSec,
-    event: 'update',
-    'content-state': contentState,
-    'stale-date': nowSec + 15 * 60,   // iOS greys it out if no update in 15 min
+  // Push-to-start (iOS 17.2+): start a fresh activity remotely. The app is woken
+  // to hand us the new activity's update token (via /register).
+  const startFresh = async (reason: string) => {
+    if (!startToken) return NextResponse.json({ sent: false, reason: `${reason}; no push-to-start token (open the app)` });
+    if (now - lastStartPushAt < START_COOLDOWN_MS && lastStartPushAt > activityStartedAt) {
+      return NextResponse.json({ sent: false, reason: `${reason}; start already sent, waiting for update token` });
+    }
+    const res = await sendApns(startToken, {
+      aps: {
+        timestamp: nowSec,
+        event: 'start',
+        'content-state': contentState,
+        'attributes-type': 'GlucoseActivityAttributes',
+        attributes: { name: 'glucose' },
+        'input-push-token': 1,
+        'stale-date': staleDate,
+        // Required for push-to-start. No sound → it appears quietly.
+        alert: { title: 'Glucose', body: `${cur.value} ${cur.trend}` },
+      },
+    });
+    // Only start the cooldown when APNs accepted the start; a rejected one is retried next tick.
+    await setDoc(tokensRef, { updateToken: deleteField(), ...(res.status === 200 ? { lastStartPushAt: now } : {}) }, { merge: true });
+    lastPushed = null;
+    return NextResponse.json({ started: res.status === 200, reason, apnsStatus: res.status, apnsBody: res.body });
   };
 
   try {
-    const res = await sendApns(token, { aps });
-    return NextResponse.json({ sent: res.status === 200, apnsStatus: res.status, apnsBody: res.body });
+    if (!token) return await startFresh('no running activity');
+
+    // Nearing iOS's 8h limit → end the old activity (removing it from the lock
+    // screen right away) and start a new one.
+    if (startToken && activityStartedAt && now - activityStartedAt > ROLL_AFTER_MS) {
+      await sendApns(token, {
+        aps: { timestamp: nowSec, event: 'end', 'content-state': contentState, 'dismissal-date': nowSec },
+      }).catch(() => {});
+      return await startFresh('rolled over before 8h limit');
+    }
+
+    // Nothing new from the sensor since the last push → skip (saves budget).
+    // `?force=1` (refresh button / app foreground) always pushes.
+    const force = new URL(req.url).searchParams.get('force') === '1';
+    if (!force && lastPushed && lastPushed.token === token && lastPushed.epoch === cur.epoch) {
+      return NextResponse.json({ sent: false, reason: 'no new reading', epoch: cur.epoch });
+    }
+
+    const aps = { timestamp: nowSec, event: 'update', 'content-state': contentState, 'stale-date': staleDate };
+    const res = await sendApns(token, { aps }, 'liveactivity', nowSec + 120);
+    if (res.status === 200) {
+      lastPushed = { token, epoch: cur.epoch };
+    } else if (res.status === 410 || /BadDeviceToken|Unregistered|ExpiredToken/.test(res.body)) {
+      // The activity this token addressed is gone → start a new one.
+      return await startFresh(`update token dead (${res.status})`);
+    }
+    return NextResponse.json({ sent: res.status === 200, apnsStatus: res.status, apnsBody: res.body, readingAgeSec: Math.round((now - cur.epoch) / 1000) });
   } catch (e) {
     return NextResponse.json({ error: 'apns send failed', detail: String(e) }, { status: 502 });
   }

@@ -55,10 +55,13 @@ struct Glance: Codable, Hashable {
         return .red
     }
 
-    // Age in whole MINUTES (no seconds), for the label.
-    var minutesOld: Int { max(0, Int(Date().timeIntervalSince(readingDate) / 60)) }
-    var ageText: String { minutesOld == 0 ? "now" : "\(minutesOld)m" }
-    var isStale: Bool { minutesOld > 12 }
+    // Stale is evaluated against the timeline ENTRY's date, never Date(): WidgetKit
+    // renders entries ahead of time, so Date() here is the render time, not the
+    // time the entry is on screen. (The age itself is drawn by AgeLabel, which
+    // the system keeps ticking without a reload.)
+    static let staleAfter: TimeInterval = 12 * 60
+    var staleDate: Date { readingDate.addingTimeInterval(Glance.staleAfter) }
+    func isStale(at now: Date) -> Bool { now >= staleDate }
 
     // When active insulin runs out = last dose time + DIA.
     var iobEndsAt: Date? {
@@ -100,8 +103,9 @@ struct Glance: Codable, Hashable {
 
 enum GlanceLoader {
     // If the shared cache is fresher than this, use it (so every surface agrees
-    // without re-fetching). Libre updates ~every 5 min, so 120s is safe.
-    private static let cacheFreshSeconds: TimeInterval = 120
+    // without re-fetching). LibreLinkUp publishes every ~60s and widget reloads
+    // are rare and budgeted, so a reload must not settle for a 2-minute-old copy.
+    private static let cacheFreshSeconds: TimeInterval = 45
 
     static func fetch() async -> Glance? {
         // 1) Fresh shared cache → use it so app + widgets show the same value.
@@ -121,15 +125,22 @@ enum GlanceLoader {
     }
 
     private static func fetchData(_ url: URL) async -> Data? {
-        do { let (d, _) = try await URLSession.shared.data(from: url); return d } catch { return nil }
+        // Skip URLCache: a reload must never be answered with an old reading.
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        do { let (d, _) = try await URLSession.shared.data(for: req); return d } catch { return nil }
     }
 
     private static func build(_ glucose: GlucoseResponse?, _ insulin: InsulinResponse?) -> Glance? {
         guard let cur = glucose?.current else { return nil }
         let fourHoursAgo = Date().addingTimeInterval(-4 * 3600)
-        let hist = (glucose?.history ?? [])
+        var hist = (glucose?.history ?? [])
             .map { Glance.HistPoint(value: $0.value, date: Date(timeIntervalSince1970: $0.epoch / 1000)) }
             .filter { $0.date >= fourHoursAgo }
+        // The graph series is 5-min points trailing real time by 15-20 min —
+        // append the live reading so the line ends at the number shown.
+        let curDate = Date(timeIntervalSince1970: cur.epoch / 1000)
+        if curDate > (hist.last?.date ?? .distantPast) { hist.append(.init(value: cur.value, date: curDate)) }
         let iso = ISO8601DateFormatter()
         return Glance(
             value: cur.value, mmol: cur.valueMmol, trend: cur.trend,
@@ -142,5 +153,22 @@ enum GlanceLoader {
             lastDoseMeal: insulin?.lastDose?.meal,
             lastDoseDate: insulin?.lastDose.flatMap { iso.date(from: $0.timestamp) },
             history: hist)
+    }
+}
+
+// MARK: - Self-updating age
+
+// Counts up from the reading time ("3:42"). The system keeps a timer Text
+// ticking on its own — in widgets AND Live Activities — so the age stays true
+// between reloads/pushes. A string computed from Date() froze at whatever it was
+// when the view was last rendered (e.g. "1m" on a reading that was 9 min old).
+struct AgeLabel: View {
+    let since: Date
+    var body: some View {
+        Text(min(since, Date()), style: .timer)
+            .monospacedDigit()
+            .multilineTextAlignment(.trailing)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
     }
 }

@@ -12,6 +12,7 @@ import AppIntents
 struct RefreshGlanceIntent: AppIntent {
     static var title: LocalizedStringResource = "Refresh glucose"
     func perform() async throws -> some IntentResult {
+        SharedStore.invalidate()   // a manual refresh always goes to the network
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
@@ -29,8 +30,15 @@ struct GlanceProvider: TimelineProvider {
     func getTimeline(in context: Context, completion: @escaping (Timeline<GlanceEntry>) -> Void) {
         Task {
             let g = await GlanceLoader.fetch()
-            completion(Timeline(entries: [GlanceEntry(date: Date(), glance: g)],
-                                policy: .after(Date().addingTimeInterval(10 * 60))))
+            let now = Date()
+            var entries = [GlanceEntry(date: now, glance: g)]
+            // Second entry at the moment the reading turns stale, so the widget
+            // flags itself even if iOS doesn't grant another reload in time.
+            if let g, g.staleDate > now { entries.append(GlanceEntry(date: g.staleDate, glance: g)) }
+            // Ask for 5 min. iOS budgets widget reloads (roughly 40-70/day), so
+            // this is a request, not a guarantee — the stale entry + ticking age
+            // cover the gap honestly.
+            completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(5 * 60))))
         }
     }
 }
@@ -138,6 +146,7 @@ struct ReloadButton: View {
 // Number + trend + age + reload — reload sits right next to the glucose number.
 struct HeaderRow: View {
     let g: Glance
+    let now: Date
     var numberSize: CGFloat = 34
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -146,8 +155,9 @@ struct HeaderRow: View {
                 .foregroundStyle(g.color).shadow(color: g.color.opacity(0.5), radius: 7)
             Text(g.trend).font(.system(size: numberSize * 0.5, weight: .bold)).foregroundStyle(g.color)
             Spacer(minLength: 2)
-            Text(g.ageText).font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(g.isStale ? .red : .white.opacity(0.5))
+            AgeLabel(since: g.readingDate).font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(g.isStale(at: now) ? .red : .white.opacity(0.5))
+                .frame(width: 34, alignment: .trailing)
             ReloadButton()
         }
     }
@@ -157,10 +167,11 @@ struct HeaderRow: View {
 
 struct GlanceMediumView: View {   // wide: info column + tall graph
     let g: Glance
+    let now: Date
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
-                HeaderRow(g: g)
+                HeaderRow(g: g, now: now)
                 if g.iob > 0 { Chip(tint: .cyan) { Text(g.iobLine) } }
                 if let meal = g.lastDoseMeal {
                     VStack(alignment: .leading, spacing: 1) {
@@ -179,9 +190,10 @@ struct GlanceMediumView: View {   // wide: info column + tall graph
 
 struct GlanceSmallView: View {   // square: compact header + footer, graph fills the middle
     let g: Glance
+    let now: Date
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HeaderRow(g: g, numberSize: 30)
+            HeaderRow(g: g, now: now, numberSize: 30)
             ScaledChart(history: g.history, tint: g.color)
                 .frame(maxHeight: .infinity)   // <- graph takes all remaining height
             VStack(alignment: .leading, spacing: 1) {
@@ -200,6 +212,7 @@ struct GlanceSmallView: View {   // square: compact header + footer, graph fills
 
 struct GlanceLockView: View {   // accessoryRectangular — tap opens app
     let g: Glance
+    let now: Date
     // Big, centred, glanceable: number + trend on top, IOB + age below.
     // No graph (per request). Monochrome — iOS tints lock-screen widgets.
     var body: some View {
@@ -211,10 +224,14 @@ struct GlanceLockView: View {   // accessoryRectangular — tap opens app
                 Text(g.trend).font(.title2.weight(.semibold))
                 Spacer(minLength: 0)
             }
-            Text(g.iob > 0 ? "IOB \(String(format: "%.1f", g.iob))u · \(g.ageText)" : g.ageText)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .center)
+            HStack(spacing: 4) {
+                if g.isStale(at: now) { Image(systemName: "exclamationmark.triangle.fill") }
+                if g.iob > 0 { Text("IOB \(String(format: "%.1f", g.iob))u ·") }
+                AgeLabel(since: g.readingDate).frame(width: 40, alignment: g.iob > 0 ? .leading : .center)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .center)
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -231,9 +248,9 @@ struct GlanceWidgetEntryView: View {
         Group {
             if let g = entry.glance {
                 switch family {
-                case .systemMedium: GlanceMediumView(g: g)
-                case .accessoryRectangular: GlanceLockView(g: g)
-                default: GlanceSmallView(g: g)
+                case .systemMedium: GlanceMediumView(g: g, now: entry.date)
+                case .accessoryRectangular: GlanceLockView(g: g, now: entry.date)
+                default: GlanceSmallView(g: g, now: entry.date)
                 }
             } else {
                 VStack(spacing: 2) { Image(systemName: "drop.slash"); Text("No data").font(.caption2) }

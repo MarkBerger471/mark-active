@@ -61,10 +61,9 @@ struct GlucoseActivityAttributes: ActivityAttributes {
             if value <= 160 { return .orange }
             return .red
         }
-        var ageText: String {
-            let m = max(0, Int(Date().timeIntervalSince(readingDate) / 60))
-            return m == 0 ? "now" : "\(m)m"
-        }
+        // No reading yet (activity just started, first push not in) → show "--".
+        var hasReading: Bool { value > 0 }
+        var valueText: String { hasReading ? "\(Int(value))" : "--" }
         var iobLine: String {
             let base = "IOB \(String(format: "%.1f", iob))u"
             guard iob > 0, let d = lastDose,

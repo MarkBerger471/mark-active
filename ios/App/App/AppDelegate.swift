@@ -9,10 +9,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     var window: UIWindow?
 
+    // Live Activity bookkeeping (see the extension below).
+    private var observedActivityIDs = Set<String>()
+    private var liveObserversStarted = false
+
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         // Phase 2: register for remote notifications so the server can send a
         // silent background push that wakes us to refresh widgets.
         application.registerForRemoteNotifications()
+        // Must run at launch (not only on foreground): when the server starts a
+        // Live Activity by push, iOS launches us in the BACKGROUND to collect the
+        // new activity's update token.
+        observeLiveActivityPush()
         return true
     }
 
@@ -60,9 +68,20 @@ extension AppDelegate {
         guard #available(iOS 16.2, *) else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
-        // Already running → just re-attach the token observer and keep it.
-        if let existing = Activity<GlucoseActivityAttributes>.activities.first {
+        // `activities` also lists ENDED ones: after iOS's 8h limit the activity
+        // stays on the lock screen (frozen) for up to 4 more hours. Treating that
+        // as "already running" is what left a dead number on the lock screen even
+        // after opening the app. Keep one live activity, clear everything else.
+        let all = Activity<GlucoseActivityAttributes>.activities
+        let live = all.filter { $0.activityState == .active || $0.activityState == .stale }
+        let extra = all.filter { a in !live.contains(where: { $0.id == a.id }) } + live.dropFirst()
+        for a in extra { Task { await a.end(nil, dismissalPolicy: .immediate) } }
+
+        if let existing = live.first {
             observeToken(existing)
+            // Re-post the token on every foreground (self-heals a lost server
+            // record) — which also triggers an immediate push of the latest reading.
+            if let data = existing.pushToken { Task { await registerToken(hex(data)) } }
             return
         }
         let initial = GlucoseActivityAttributes.ContentState(
@@ -79,30 +98,69 @@ extension AppDelegate {
         }
     }
 
-    @available(iOS 16.2, *)
-    private func observeToken(_ activity: Activity<GlucoseActivityAttributes>) {
+    // Push-to-start (iOS 17.2+): hand the server a token it can use to START a
+    // Live Activity remotely, so it can replace the activity before iOS's 8h
+    // limit / after it dies — without the app being opened.
+    func observeLiveActivityPush() {
+        guard #available(iOS 17.2, *) else { return }
+        guard !liveObserversStarted else { return }
+        liveObserversStarted = true
         Task {
-            for await tokenData in activity.pushTokenUpdates {
-                let token = tokenData.map { String(format: "%02x", $0) }.joined()
-                await registerToken(token)
+            for await data in Activity<GlucoseActivityAttributes>.pushToStartTokenUpdates {
+                await postTokens(["startToken": hex(data)])
+            }
+        }
+        Task {
+            // Fires for every newly started activity, including push-started ones.
+            for await activity in Activity<GlucoseActivityAttributes>.activityUpdates {
+                // A new activity replaces the ones we were already tracking.
+                if !observedActivityIDs.contains(activity.id) {
+                    for old in Activity<GlucoseActivityAttributes>.activities
+                    where old.id != activity.id && observedActivityIDs.contains(old.id) {
+                        await old.end(nil, dismissalPolicy: .immediate)
+                    }
+                }
+                observeToken(activity)
             }
         }
     }
 
-    private func registerToken(_ token: String) async {
+    @available(iOS 16.2, *)
+    private func observeToken(_ activity: Activity<GlucoseActivityAttributes>) {
+        guard observedActivityIDs.insert(activity.id).inserted else { return }
+        Task {
+            for await tokenData in activity.pushTokenUpdates {
+                await registerToken(hex(tokenData))
+            }
+        }
+    }
+
+    private func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+
+    private func postTokens(_ body: [String: String]) async {
         guard let url = URL(string: "https://mark-active.netlify.app/api/live-activity/register") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["updateToken": token])
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         _ = try? await URLSession.shared.data(for: req)
+    }
+
+    private func registerToken(_ token: String) async {
+        await postTokens(["updateToken": token])
+        // Have the server push the latest reading straight away, so a new or
+        // just-foregrounded activity doesn't wait for the next cron minute.
+        _ = await fetchData("https://mark-active.netlify.app/api/live-activity/push?force=1")
     }
 
     // Fetch latest glucose + insulin, write them to the shared App Group cache,
     // and reload the widgets so every surface reads the same reading.
     private func fetchData(_ s: String) async -> Data? {
         guard let url = URL(string: s) else { return nil }
-        return (try? await URLSession.shared.data(from: url))?.0
+        // Skip URLCache: never hand the widgets an old reading as "fresh".
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        return (try? await URLSession.shared.data(for: req))?.0
     }
 
     private func refreshSharedGlucose(completion: ((UIBackgroundFetchResult) -> Void)? = nil) {

@@ -20,6 +20,11 @@ enum SharedStore {
         d.set(Date().timeIntervalSince1970, forKey: tKey)
     }
 
+    /// Force the next read to hit the network (manual refresh button).
+    static func invalidate() {
+        UserDefaults(suiteName: suiteName)?.removeObject(forKey: tKey)
+    }
+
     /// Cached payloads + their age in seconds, or nil if nothing cached yet.
     static func read() -> (glucose: Data?, insulin: Data?, age: TimeInterval)? {
         guard let d = UserDefaults(suiteName: suiteName) else { return nil }

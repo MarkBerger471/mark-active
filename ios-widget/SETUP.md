@@ -71,8 +71,12 @@ What was set up:
 - **Cron:** `netlify/functions/live-push.mjs` (`*/5 * * * *`) pings the push
   endpoint so it self‑updates.
 
-Note: iOS ends Live Activities after ~8 h → opening the app restarts it
-(AppDelegate). Original plugin‑based sketch (unused) is below for reference.
+Note: iOS ends Live Activities after 8 h. The push sender rolls the activity
+over at 7h45m via push-to-start (iOS 17.2+; the app registers a `startToken`),
+and opening the app also replaces a dead one (AppDelegate). The cron runs every
+minute; the sender skips pushes when there is no new reading. Info.plist has
+`NSSupportsLiveActivitiesFrequentUpdates` — keep "More Frequent Updates" on in
+Settings → Mark Active → Live Activities. Original plugin‑based sketch (unused) is below for reference.
 
 ## (unused) Original plugin approach — Live Activity
 

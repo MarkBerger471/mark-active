@@ -12,7 +12,11 @@ import AppIntents
 struct ForcePushIntent: AppIntent {
     static var title: LocalizedStringResource = "Refresh glucose"
     func perform() async throws -> some IntentResult {
-        _ = try? await URLSession.shared.data(from: GlanceConfig.forcePushURL)
+        // force=1 → push even if the server already sent this reading.
+        let sep = GlanceConfig.keyQuery.isEmpty ? "?" : "&"
+        if let url = URL(string: GlanceConfig.forcePushURL.absoluteString + sep + "force=1") {
+            _ = try? await URLSession.shared.data(from: url)
+        }
         return .result()
     }
 }
@@ -26,6 +30,7 @@ private func liveZone(_ v: Double) -> Color {
 
 private struct LiveChart: View {
     let history: [GlucoseActivityAttributes.ContentState.HistItem]
+    var showAxes: Bool = false   // full scale (lock banner) vs compact (Dynamic Island)
     var body: some View {
         Chart {
             RectangleMark(yStart: .value("lo", 80.0), yEnd: .value("hi", 120.0))
@@ -41,38 +46,62 @@ private struct LiveChart: View {
                         .foregroundStyle(c).lineStyle(.init(lineWidth: 2.2, lineCap: .round))
                 }
             }
-            if let last = history.last {
-                PointMark(x: .value("t", last.date), y: .value("g", last.v))
-                    .foregroundStyle(liveZone(last.v)).symbolSize(55)
-                PointMark(x: .value("t", last.date), y: .value("g", last.v))
-                    .foregroundStyle(.white).symbolSize(12)
-            }
         }
         .chartLegend(.hidden)
         .chartYScale(domain: 40...300)
-        .chartXAxis(.hidden).chartYAxis(.hidden)
+        .chartYAxis {
+            if showAxes {
+                AxisMarks(position: .trailing, values: [80.0, 160.0, 240.0]) {
+                    AxisGridLine().foregroundStyle(.white.opacity(0.12))
+                    AxisValueLabel().foregroundStyle(.white.opacity(0.5)).font(.system(size: 9, weight: .medium))
+                }
+            }
+        }
+        .chartXAxis {
+            if showAxes {
+                AxisMarks(values: .stride(by: .hour, count: 1)) {
+                    AxisGridLine().foregroundStyle(.white.opacity(0.06))
+                    AxisValueLabel(format: .dateTime.hour(), anchor: .top)
+                        .foregroundStyle(.white.opacity(0.45)).font(.system(size: 9, weight: .medium))
+                }
+            } else {
+                AxisMarks { _ in }
+            }
+        }
     }
 }
 
 struct GlucoseLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: GlucoseActivityAttributes.self) { context in
-            // Lock-screen banner
+            // Lock-screen banner. `context.isStale` flips at the pushed stale-date
+            // (reading time + 7 min) with no push needed — so if updates stop
+            // arriving, the number greys out instead of posing as current.
             let s = context.state
+            let stale = context.isStale || !s.hasReading
+            let tint: Color = stale ? .gray : s.color
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Text("\(Int(s.value))")
+                        Text(s.valueText)
                             .font(.system(size: 42, weight: .black, design: .rounded))
-                            .foregroundStyle(s.color).shadow(color: s.color.opacity(0.5), radius: 6)
-                        Text(s.trend).font(.title2.weight(.bold)).foregroundStyle(s.color)
-                        Text(s.ageText).font(.caption).foregroundStyle(.secondary).padding(.leading, 1)
+                            .foregroundStyle(tint).shadow(color: tint.opacity(stale ? 0 : 0.5), radius: 6)
+                        Text(s.trend).font(.title2.weight(.bold)).foregroundStyle(tint)
+                        if s.hasReading {
+                            AgeLabel(since: s.readingDate).font(.caption)
+                                .foregroundStyle(stale ? .red : .secondary)
+                                .frame(width: 40, alignment: .leading)
+                        }
+                    }
+                    if stale && s.hasReading {
+                        Label("No recent reading", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2.weight(.semibold)).foregroundStyle(.red)
                     }
                     if s.iob > 0 { Text(s.iobLine).font(.caption2.weight(.medium)).foregroundStyle(.cyan) }
                     if let md = s.mealDetail { Text(md).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
                 }
                 Spacer(minLength: 4)
-                LiveChart(history: s.history).frame(width: 132)
+                LiveChart(history: s.history, showAxes: true).frame(width: 150)
                 Button(intent: ForcePushIntent()) { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
             }
@@ -80,16 +109,22 @@ struct GlucoseLiveActivity: Widget {
             .activityBackgroundTint(Color.black.opacity(0.55))
         } dynamicIsland: { context in
             let s = context.state
+            let stale = context.isStale || !s.hasReading
+            let tint: Color = stale ? .gray : s.color
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 3) {
-                        Text("\(Int(s.value))").font(.title2).bold().foregroundStyle(s.color)
-                        Text(s.trend).foregroundStyle(s.color)
+                        Text(s.valueText).font(.title2).bold().foregroundStyle(tint)
+                        Text(s.trend).foregroundStyle(tint)
                     }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     VStack(alignment: .trailing, spacing: 1) {
-                        Text(s.ageText).font(.caption2).foregroundStyle(.secondary)
+                        if s.hasReading {
+                            AgeLabel(since: s.readingDate).font(.caption2)
+                                .foregroundStyle(stale ? .red : .secondary)
+                                .frame(width: 44, alignment: .trailing)
+                        }
                         if s.iob > 0 { Text("IOB \(s.iob, specifier: "%.1f")u").font(.caption2).foregroundStyle(.cyan) }
                     }
                 }
@@ -97,11 +132,11 @@ struct GlucoseLiveActivity: Widget {
                     LiveChart(history: s.history).frame(height: 42)
                 }
             } compactLeading: {
-                Text("\(Int(s.value))").bold().foregroundStyle(s.color)
+                Text(s.valueText).bold().foregroundStyle(tint)
             } compactTrailing: {
-                Text(s.trend).foregroundStyle(s.color)
+                Text(stale ? "!" : s.trend).foregroundStyle(stale ? .red : tint)
             } minimal: {
-                Text("\(Int(s.value))").font(.caption2).bold().foregroundStyle(s.color)
+                Text(s.valueText).font(.caption2).bold().foregroundStyle(tint)
             }
         }
     }
