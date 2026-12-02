@@ -30,6 +30,10 @@ html {
      nav bar — out of place while scrolling. The web PWA already pins the nav;
      this makes the native app behave identically. */
   overscroll-behavior: none;
+  /* No double-tap zoom. In the native WKWebView a double tap zoomed the page in
+     and left it stuck there. `manipulation` keeps scrolling and pinch-zoom but
+     drops the double-tap gesture (which also removes the tap delay). */
+  touch-action: manipulation;
 }
 
 body {
