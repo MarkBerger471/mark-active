@@ -76,9 +76,48 @@ const STALE_AFTER_SEC = 7 * 60;
 // spend iOS's high-priority Live Activity budget on identical content.
 let lastPushed: { token: string; epoch: number } | null = null;
 
+// WidgetKit pushes (home/lock widgets) are budgeted by iOS like timeline reloads
+// (~40-70/day), so one per reading would burn the day's allowance in an hour.
+// Send one every WIDGET_PUSH_EVERY_MS, and sooner (but never closer together
+// than WIDGET_PUSH_MIN_GAP_MS) when it matters: the value moved a lot or crossed
+// into/out of low (<80) or high (>160).
+const WIDGET_PUSH_EVERY_MS = 15 * 60 * 1000;
+const WIDGET_PUSH_MIN_GAP_MS = 3 * 60 * 1000;
+const WIDGET_PUSH_DELTA = 15;
+let lastWidgetPush: { at: number; value: number; topic?: string } | null = null;
+const zoneOf = (v: number) => (v < 80 ? 'low' : v > 160 ? 'high' : 'ok');
+
+async function pushWidgets(widgetToken: string, value: number, force: boolean): Promise<string> {
+  const now = Date.now();
+  if (!force && lastWidgetPush) {
+    const gap = now - lastWidgetPush.at;
+    const urgent = Math.abs(value - lastWidgetPush.value) >= WIDGET_PUSH_DELTA || zoneOf(value) !== zoneOf(lastWidgetPush.value);
+    if (gap < WIDGET_PUSH_MIN_GAP_MS || (gap < WIDGET_PUSH_EVERY_MS && !urgent)) return 'skipped';
+  }
+  const bundle = process.env.APP_BUNDLE_ID!;
+  const body = { aps: { 'content-changed': true } };
+  // Apple's docs say "<bundle ID>.push-type.widgets" without saying whether that
+  // is the app's or the widget extension's ID. Try the app's; if APNs rejects
+  // it, try the extension's, and remember whichever works.
+  const topics = lastWidgetPush?.topic
+    ? [lastWidgetPush.topic]
+    : [`${bundle}.push-type.widgets`, `${bundle}.GlucoseWidget.push-type.widgets`];
+  let last = '';
+  for (const topic of topics) {
+    const res = await sendApns(widgetToken, body, 'widgets', Math.floor(now / 1000) + 300, topic);
+    if (res.status === 200) {
+      lastWidgetPush = { at: now, value, topic };
+      return `sent (${topic})`;
+    }
+    last = `${res.status} ${res.body}`;
+  }
+  lastWidgetPush = null;
+  return `failed: ${last}`;
+}
+
 // kind 'liveactivity' → updates the Live Activity; 'background' → silent push
 // that wakes the app to refresh the shared cache + reload widgets (Phase 2).
-function sendApns(token: string, body: object, kind: 'liveactivity' | 'background' = 'liveactivity', expirationSec?: number): Promise<{ status: number; body: string }> {
+function sendApns(token: string, body: object, kind: 'liveactivity' | 'background' | 'widgets' = 'liveactivity', expirationSec?: number, topicOverride?: string): Promise<{ status: number; body: string }> {
   const host = process.env.APNS_ENV === 'production'
     ? 'https://api.push.apple.com' : 'https://api.sandbox.push.apple.com';
   const bundle = process.env.APP_BUNDLE_ID!;
@@ -91,9 +130,9 @@ function sendApns(token: string, body: object, kind: 'liveactivity' | 'backgroun
       ':method': 'POST',
       ':path': `/3/device/${token}`,
       authorization: `bearer ${jwt}`,
-      'apns-topic': isLA ? `${bundle}.push-type.liveactivity` : bundle,
-      'apns-push-type': isLA ? 'liveactivity' : 'background',
-      'apns-priority': isLA ? '10' : '5',
+      'apns-topic': topicOverride ?? (isLA ? `${bundle}.push-type.liveactivity` : kind === 'widgets' ? `${bundle}.push-type.widgets` : bundle),
+      'apns-push-type': kind,
+      'apns-priority': kind === 'background' ? '5' : '10',
       // Don't let APNs queue a glucose value and deliver it late: if the phone
       // is unreachable past this time, drop it (a newer push will follow).
       ...(expirationSec ? { 'apns-expiration': String(expirationSec) } : {}),
@@ -135,6 +174,12 @@ export async function GET(req: Request) {
   }
 
   const tok = tokSnap.exists() ? tokSnap.data() : {};
+  const force = new URL(req.url).searchParams.get('force') === '1';
+  const widgetToken = tok.widgetToken as string | undefined;
+  // Home/lock widgets: independent of whether a Live Activity is running.
+  const widgets = widgetToken && g?.current?.value
+    ? await pushWidgets(widgetToken, g.current.value, force).catch(e => `error: ${e}`)
+    : 'no widget token';
   const token = tok.updateToken as string | undefined;
   const startToken = tok.startToken as string | undefined;
   const activityStartedAt = (tok.activityStartedAt as number | undefined) ?? 0;
@@ -209,9 +254,8 @@ export async function GET(req: Request) {
 
     // Nothing new from the sensor since the last push → skip (saves budget).
     // `?force=1` (refresh button / app foreground) always pushes.
-    const force = new URL(req.url).searchParams.get('force') === '1';
     if (!force && lastPushed && lastPushed.token === token && lastPushed.epoch === cur.epoch) {
-      return NextResponse.json({ sent: false, reason: 'no new reading', epoch: cur.epoch });
+      return NextResponse.json({ sent: false, reason: 'no new reading', epoch: cur.epoch, widgets });
     }
 
     const aps = { timestamp: nowSec, event: 'update', 'content-state': contentState, 'stale-date': staleDate };
@@ -222,7 +266,7 @@ export async function GET(req: Request) {
       // The activity this token addressed is gone → start a new one.
       return await startFresh(`update token dead (${res.status})`);
     }
-    return NextResponse.json({ sent: res.status === 200, apnsStatus: res.status, apnsBody: res.body, readingAgeSec: Math.round((now - cur.epoch) / 1000) });
+    return NextResponse.json({ sent: res.status === 200, apnsStatus: res.status, apnsBody: res.body, readingAgeSec: Math.round((now - cur.epoch) / 1000), widgets });
   } catch (e) {
     return NextResponse.json({ error: 'apns send failed', detail: String(e) }, { status: 502 });
   }

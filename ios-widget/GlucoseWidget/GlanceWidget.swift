@@ -18,6 +18,42 @@ struct RefreshGlanceIntent: AppIntent {
     }
 }
 
+// MARK: - Push updates (iOS 26+)
+
+// WidgetKit push: the server tells the widget to reload when a new reading is
+// in, instead of waiting for iOS to grant a timeline refresh. WidgetKit hands us
+// a push token here; we give it to the server (/api/live-activity/register).
+// Apple still budgets these pushes, so the server sends them selectively.
+struct GlucosePushHandler: WidgetPushHandler {
+    init() {}
+    func pushTokenDidChange(_ pushInfo: WidgetPushInfo, widgets: [WidgetInfo]) {
+        Task { await WidgetPushRegistrar.register(pushInfo.token) }
+    }
+}
+
+enum WidgetPushRegistrar {
+    private static let sentKey = "widgetTokenSent"
+    private static let sentAtKey = "widgetTokenSentAt"
+
+    // Post the token unless the server already confirmed this exact one within
+    // the last day. Called on token change AND on every timeline reload, so a
+    // post that failed (offline, server not yet updated) is retried by itself.
+    static func register(_ data: Data) async {
+        let token = data.map { String(format: "%02x", $0) }.joined()
+        let store = UserDefaults(suiteName: SharedStore.suiteName)
+        let now = Date().timeIntervalSince1970
+        if store?.string(forKey: sentKey) == token, now - (store?.double(forKey: sentAtKey) ?? 0) < 86_400 { return }
+        var req = URLRequest(url: GlanceConfig.registerURL)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["widgetToken": token])
+        guard let (_, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+        store?.set(token, forKey: sentKey)
+        store?.set(now, forKey: sentAtKey)
+    }
+}
+
 // MARK: - Timeline
 
 struct GlanceEntry: TimelineEntry { let date: Date; let glance: Glance? }
@@ -30,6 +66,7 @@ struct GlanceProvider: TimelineProvider {
     func getTimeline(in context: Context, completion: @escaping (Timeline<GlanceEntry>) -> Void) {
         Task {
             let g = await GlanceLoader.fetch()
+            if let info = await WidgetCenter.shared.currentPushInfo { await WidgetPushRegistrar.register(info.token) }
             let now = Date()
             var entries = [GlanceEntry(date: now, glance: g)]
             // Second entry at the moment the reading turns stale, so the widget
@@ -272,6 +309,7 @@ struct GlucoseWidget: Widget {
         .description("Glucose, 6h trend, IOB.")
         .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular])
         .contentMarginsDisabled()
+        .pushHandler(GlucosePushHandler.self)
     }
 }
 

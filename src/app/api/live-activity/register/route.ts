@@ -11,7 +11,7 @@ export const dynamic = 'force-dynamic';
 
 export async function POST(req: Request) {
   if (!checkWidgetKey(req)) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
-  let body: { updateToken?: string; startToken?: string };
+  let body: { updateToken?: string; startToken?: string; widgetToken?: string };
   try {
     body = await req.json();
   } catch {
@@ -28,7 +28,9 @@ export async function POST(req: Request) {
     if (!prev.exists() || prev.data().updateToken !== body.updateToken) patch.activityStartedAt = Date.now();
   }
   if (body.startToken) patch.startToken = body.startToken;
-  if (!body.updateToken && !body.startToken) {
+  // WidgetKit push token (iOS 26+) — lets the push sender reload the home/lock widgets.
+  if (body.widgetToken) patch.widgetToken = body.widgetToken;
+  if (!body.updateToken && !body.startToken && !body.widgetToken) {
     return NextResponse.json({ error: 'no token' }, { status: 400 });
   }
   await setDoc(ref, patch, { merge: true });
