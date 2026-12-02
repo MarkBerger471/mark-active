@@ -26,9 +26,30 @@ export default function PWAProvider() {
       }
     }
 
+    // A new build finished downloading in the background. Switch to it right
+    // away ONLY if this launch is still young and the user hasn't touched
+    // anything — otherwise leave the session alone (it picks up the new build
+    // at the next launch). Unlike the old controllerchange reload, this fires
+    // after the new files are fully cached, so the reload cannot land on a
+    // half-filled cache.
+    const startedAt = Date.now();
+    let interacted = false;
+    const markInteracted = () => { interacted = true; };
+    const interactionEvents = ['pointerdown', 'keydown', 'touchstart', 'wheel'] as const;
+    interactionEvents.forEach(e => window.addEventListener(e, markInteracted, { passive: true, capture: true }));
+    const onSwMessage = (e: MessageEvent) => {
+      if (e.data?.type !== 'bb-new-build') return;
+      if (!interacted && Date.now() - startedAt < 20_000) window.location.reload();
+    };
+    navigator.serviceWorker?.addEventListener('message', onSwMessage);
+
     flushSyncQueue();
     window.addEventListener('online', flushSyncQueue);
-    return () => window.removeEventListener('online', flushSyncQueue);
+    return () => {
+      window.removeEventListener('online', flushSyncQueue);
+      navigator.serviceWorker?.removeEventListener('message', onSwMessage);
+      interactionEvents.forEach(e => window.removeEventListener(e, markInteracted, { capture: true }));
+    };
   }, []);
 
   return null;

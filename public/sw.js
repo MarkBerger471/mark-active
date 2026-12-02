@@ -2,7 +2,10 @@
 // deletes any cache whose name != CACHE_NAME, so bumping is what forces
 // returning clients off the previously-cached (stale) shell. Deploys that
 // don't bump it leave repeat visitors on the old version until manual cache-bust.
-const CACHE_NAME = 'bb-shell-v59';
+const CACHE_NAME = 'bb-shell-v60';
+// Page-to-page navigation payloads (Next.js "RSC" requests). Kept in their own
+// cache so they can be dropped as a unit when a new build is detected.
+const RSC_CACHE = 'bb-rsc-v1';
 const IS_LOCALHOST = self.location.hostname === 'localhost' || self.location.hostname === '127.0.0.1';
 // Precache the app-shell HTML + the PWA manifest so a repeat/standalone launch
 // paints from cache with zero network wait (stale-while-revalidate below keeps
@@ -25,7 +28,7 @@ self.addEventListener('install', (event) => {
           return cache.put(url, res).then(() => precacheAssets(forAssets));
         })
       ))
-    )
+    ).then(() => caches.delete(RSC_CACHE))
   );
   self.skipWaiting();
 });
@@ -35,6 +38,59 @@ self.addEventListener('install', (event) => {
 // still had to download the whole bundle before anything could render. With it,
 // a launch needs nothing from the network to paint — the next version's files
 // are fetched in the background while the current one is on screen.
+// The set of script files a page's HTML loads identifies the build it belongs to.
+function buildSignature(html) {
+  return [...new Set(html.match(/\/_next\/static\/[^"'\\ )<>]+\.js/g) || [])].sort().join('|');
+}
+
+// A fresh copy of a page arrived from the network. If it belongs to a different
+// build than the copy we had, the app was just deployed:
+//  - drop cached navigation payloads (they belong to the old build),
+//  - re-fetch the other pages too, so every tab is on the same build,
+//  - download the new build's files,
+//  - then tell open pages, which reload themselves if the user hasn't touched
+//    anything yet (see PWAProvider). Mixing an old page with new-build payloads
+//    is what made every tab tap fall back to a slow full page load.
+async function onFreshPage(request, response) {
+  const cache = await caches.open(CACHE_NAME);
+  const old = await cache.match(request);
+  const [oldSig, newHtml] = await Promise.all([
+    old ? old.text().then(buildSignature) : Promise.resolve(null),
+    response.clone().text(),
+  ]);
+  const newSig = buildSignature(newHtml);
+  await cache.put(request, response.clone());
+  if (oldSig === newSig) return;            // same build → everything is cached already
+  await caches.delete(RSC_CACHE);
+  await Promise.allSettled(PAGES.map(async (url) => {
+    const res = await fetch(url);
+    if (!cacheable(res)) return;
+    const forAssets = res.clone();
+    await cache.put(url, res);
+    await precacheAssets(forAssets);
+  }));
+  await precacheAssets(response);
+  if (oldSig !== null) {
+    const clients = await self.clients.matchAll({ type: 'window' });
+    clients.forEach((c) => c.postMessage({ type: 'bb-new-build' }));
+  }
+}
+
+// Navigation payloads: cache-first, keyed by the full URL. Next.js puts a hash
+// of the request's routing headers in the `_rsc` query param, so one URL always
+// means one payload within a build. Serving them from cache means switching
+// tabs never waits on the network (and works offline).
+async function rscCacheFirst(request) {
+  const cache = await caches.open(RSC_CACHE);
+  const hit = await cache.match(request.url, { ignoreVary: true });
+  if (hit) return hit;
+  const res = await fetch(request);
+  if (res.ok && res.status === 200 && (res.headers.get('content-type') || '').includes('text/x-component')) {
+    cache.put(request.url, res.clone()).catch(() => {});
+  }
+  return res;
+}
+
 async function precacheAssets(response) {
   try {
     const html = await response.text();
@@ -65,7 +121,7 @@ async function precacheAssets(response) {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k !== CACHE_NAME && k !== RSC_CACHE).map((k) => caches.delete(k)))
     )
   );
   // Intentionally NOT calling self.clients.claim(): existing tabs keep using
@@ -104,10 +160,12 @@ self.addEventListener('fetch', (event) => {
   // Skip API routes — straight to network
   if (url.pathname.startsWith('/api/')) return;
 
-  // Skip Next.js App Router RSC payloads and data fetches. These are
-  // versioned per build and should never come from a stale cache; the
-  // router handles its own retries far better than we can here.
-  if (url.searchParams.has('_rsc') || url.pathname.startsWith('/_next/data/')) return;
+  // Next.js App Router navigation payloads — cache-first (see rscCacheFirst).
+  if (url.origin === self.location.origin && url.searchParams.has('_rsc')) {
+    event.respondWith(rscCacheFirst(event.request).catch(() => fetch(event.request)));
+    return;
+  }
+  if (url.pathname.startsWith('/_next/data/')) return;
 
   // Static assets (immutable, hash-based filenames) — cache first
   if (url.pathname.startsWith('/_next/static/')) {
@@ -133,16 +191,9 @@ self.addEventListener('fetch', (event) => {
     const networkPromise = fetch(event.request)
       .then((response) => {
         if (cacheable(response)) {
-          const clone = response.clone();
-          const forAssets = response.clone();
-          // Store the fresh HTML, then pull the files it references, so the NEXT
-          // launch (which will be served this HTML) is fully cached too.
-          event.waitUntil(
-            caches.open(CACHE_NAME)
-              .then((cache) => cache.put(event.request, clone))
-              .then(() => precacheAssets(forAssets))
-              .catch(() => {})
-          );
+          // Store the fresh HTML; if it is a new build, bring the whole cache
+          // over to it (see onFreshPage).
+          event.waitUntil(onFreshPage(event.request, response.clone()).catch(() => {}));
         }
         return response;
       })

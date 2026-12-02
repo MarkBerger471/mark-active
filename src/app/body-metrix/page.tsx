@@ -749,7 +749,7 @@ export default function BodyMetrix() {
                   if (m.weightOnly) {
                     const wChange = getChange(m, previousWeight, 'weight');
                     return (
-                      <div key={m.date} id={`measurement-${m.date}`} className="glass-card p-4 card-animate flex items-center justify-between gap-4" style={{ animationDelay: `${mIdx * 60}ms` }}>
+                      <div key={m.date} id={`measurement-${m.date}`} className={`glass-card p-4 flex items-center justify-between gap-4 ${mIdx < 4 ? 'card-animate' : 'cv-auto'}`}>
                         <div className="flex items-center gap-4">
                           <span className="text-[10px] uppercase tracking-wider text-cyan-400/60 bg-cyan-400/10 border border-cyan-400/20 rounded px-2 py-0.5">mid-week</span>
                           <span className="text-white/80 font-semibold">{formatDate(m.date)}</span>
@@ -777,7 +777,7 @@ export default function BodyMetrix() {
                   void previous;
                   const prev = previousFull;
                   return (
-                  <div key={m.date} id={`measurement-${m.date}`} className="glass-card p-6 card-animate relative" style={{ animationDelay: `${mIdx * 60}ms` }}>
+                  <div key={m.date} id={`measurement-${m.date}`} className={`glass-card p-6 relative ${mIdx < 4 ? 'card-animate' : 'cv-auto'}`}>
                     <div
                       className="flex items-center justify-between mb-4 cursor-pointer"
                       onClick={() => setExpandedEntry(isExpanded ? null : m.date)}

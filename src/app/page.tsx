@@ -402,7 +402,7 @@ export default function Dashboard() {
 
               const glowShadow = isGood ? '0 0 10px rgba(34,197,94,0.25), 0 0 25px rgba(34,197,94,0.1)' : isBad ? '0 0 10px rgba(239,68,68,0.25), 0 0 25px rgba(239,68,68,0.1)' : 'none';
               return (
-                <div key={stat.label} className={`glass-card p-4 stat-accent card-animate bg-gradient-to-br ${tint} relative overflow-hidden`} style={{ animationDelay: `${idx * 60}ms`, boxShadow: glowShadow }}>
+                <div key={stat.label} className={`glass-card p-4 stat-accent card-animate bg-gradient-to-br ${tint} relative overflow-hidden`} style={{ animationDelay: `${Math.min(idx, 4) * 20}ms`, boxShadow: glowShadow }}>
                   <img src={`/icons/${fieldIcon[stat.field]}.png`} alt="" className={`!absolute ${stat.hero ? 'right-10 w-28 h-28 sm:right-20 sm:w-40 sm:h-40' : stat.field === 'muscleMass' ? 'right-4 w-28 h-28 sm:right-12 sm:w-40 sm:h-40' : 'right-6 w-24 h-24 sm:right-16 sm:w-32 sm:h-32'} ${iconOffset[stat.field] || 'top-1/2 -translate-y-1/2'} object-contain opacity-[0.30] pointer-events-none`} />
                   <div className="flex items-start justify-between relative z-10">
                     <div>

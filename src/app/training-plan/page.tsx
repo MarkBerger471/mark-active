@@ -1256,7 +1256,7 @@ export default function TrainingPlanPage() {
                 <div
                   key={exIdx}
                   className={`glass-card overflow-hidden transition-all card-animate bg-gradient-to-r ${statusTint} ${ex.skipped ? 'opacity-40' : ''}`}
-                  style={{ ...cardGlow, animationDelay: `${exIdx * 50}ms` }}
+                  style={{ ...cardGlow, animationDelay: `${Math.min(exIdx, 4) * 20}ms` }}
                 >
                   {/* Exercise header - tap to expand */}
                   <div
