@@ -26,6 +26,11 @@ const config: CapacitorConfig = {
     contentInset: 'never',
     // Dark background behind the web content so there's no white flash.
     backgroundColor: '#0f0f1a',
+    // Run the web view in App-Bound Domains mode (see WKAppBoundDomains in
+    // Info.plist). WKWebView only allows service workers in this mode — without
+    // it the app had no offline shell and every cold launch waited on the
+    // network before it could paint anything.
+    limitsNavigationsToAppBoundDomains: true,
   },
   backgroundColor: '#0f0f1a',
 };

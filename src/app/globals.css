@@ -78,7 +78,9 @@ body {
   background-size: 32px 32px;
 }
 
-/* Floating gradient orbs */
+/* Gradient orbs — static. They used to drift on an infinite animation, which
+   on iOS meant the 80px blur (and everything composited over it) was redrawn
+   every frame, forever, even with the app idle. */
 .orb {
   position: fixed;
   border-radius: 50%;
@@ -92,7 +94,6 @@ body {
   background: radial-gradient(circle, rgba(185, 10, 10, 0.12), transparent 70%);
   top: -100px;
   right: -100px;
-  animation: orb-drift 20s ease-in-out infinite alternate;
 }
 .orb-blue {
   width: 500px;
@@ -100,7 +101,6 @@ body {
   background: radial-gradient(circle, rgba(15, 52, 96, 0.15), transparent 70%);
   bottom: -150px;
   left: -100px;
-  animation: orb-drift 25s ease-in-out infinite alternate-reverse;
 }
 .orb-purple {
   width: 300px;
@@ -108,7 +108,6 @@ body {
   background: radial-gradient(circle, rgba(100, 50, 150, 0.08), transparent 70%);
   top: 40%;
   left: 30%;
-  animation: orb-drift 18s ease-in-out infinite alternate;
 }
 
 @keyframes orb-drift {
@@ -138,11 +137,15 @@ body {
 
 .glass-card {
   background: linear-gradient(135deg, rgba(255, 255, 255, 0.06) 0%, rgba(255, 255, 255, 0.02) 100%);
-  backdrop-filter: blur(20px) saturate(1.2);
-  -webkit-backdrop-filter: blur(20px) saturate(1.2);
+  /* No backdrop-filter here. The cards sit over a near-uniform dark background,
+     so blurring it changed almost nothing visually — but every visible card had
+     to re-blur its backdrop on each scroll frame (the background is fixed, so it
+     moves relative to the card). That was the main scroll cost on iOS. The nav
+     and overlays (.glass / .glass-strong) keep their blur: content does pass
+     beneath those. */
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 16px;
-  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: background 0.3s, border-color 0.3s, box-shadow 0.3s, transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
   box-shadow: 0 4px 24px rgba(0, 0, 0, 0.2), inset 0 0 0 0.5px rgba(255, 255, 255, 0.05);
   position: relative;
   overflow: hidden;
@@ -167,8 +170,6 @@ body {
 
 .glass-input {
   background: rgba(255, 255, 255, 0.06);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 12px;
   color: #f1f5f9;
