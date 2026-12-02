@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useAuth } from '@/contexts/AuthContext';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 
 const navItems = [
   { href: '/', label: 'Dashboard', icon: '◉' },
@@ -18,6 +18,20 @@ export default function Navigation() {
   const { logout } = useAuth();
   const [online, setOnline] = useState(true);
   const [collapsed, setCollapsed] = useState(false);
+  // The tab the finger just went down on. It is highlighted immediately, before
+  // the new page has rendered, so a tap always gets instant visual feedback.
+  // It only counts while we are still on the page it was pressed from, so it
+  // clears itself once the route changes; a press that never becomes a
+  // navigation (finger slid off) is dropped after 1.5s.
+  const [pressed, setPressed] = useState<{ href: string; from: string } | null>(null);
+  const pending = pressed && pressed.from === pathname ? pressed.href : null;
+  const pressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const press = (href: string) => {
+    if (href === pathname) return;
+    setPressed({ href, from: pathname });
+    if (pressTimer.current) clearTimeout(pressTimer.current);
+    pressTimer.current = setTimeout(() => setPressed(null), 1500);
+  };
   useEffect(() => {
     setOnline(navigator.onLine);
     const on = () => setOnline(true);
@@ -82,12 +96,14 @@ export default function Navigation() {
         <div className="glass-strong rounded-2xl max-w-5xl w-full">
           <div className="flex justify-around items-center py-1.5 px-2">
             {navItems.map((item) => {
-              const isActive = pathname === item.href;
+              const isActive = pending ? pending === item.href : pathname === item.href;
               return (
                 <Link
                   key={item.href}
                   href={item.href}
                   prefetch
+                  onPointerDown={() => press(item.href)}
+                  onPointerCancel={() => setPressed(null)}
                   // Instant tap feel: no 300ms delay, no grey flash, no text
                   // selection, and an immediate press animation. Bigger hit
                   // target (py-2, min-w-[54px]) so taps rarely miss.
