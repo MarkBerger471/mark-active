@@ -2419,12 +2419,22 @@ export default function NutritionPlanPage() {
   };
   // Sync from Firestore on mount.
   useEffect(() => {
+    // Also write the synced value to this device's localStorage. It was only
+    // put in state, so a device that didn't make the choice itself started
+    // every visit from the default mix (wrong NNU, e.g. 90.2%) and then jumped
+    // to the real one (93%) once Firestore answered.
     getSettingRemote('eaa_group_mode').then(v => {
-      if (v === '1' || v === '2-auto' || v === '2-manual' || v === 'per-meal') setEaaGroupModeState(v);
+      if (v === '1' || v === '2-auto' || v === '2-manual' || v === 'per-meal') {
+        setEaaGroupModeState(v);
+        try { localStorage.setItem('eaa_group_mode', v); } catch {}
+      }
     });
     getSettingRemote('eaa_manual_groups').then(v => {
       if (!v) return;
-      try { setEaaManualGroupsState(JSON.parse(v)); } catch {}
+      try {
+        setEaaManualGroupsState(JSON.parse(v));
+        localStorage.setItem('eaa_manual_groups', v);
+      } catch {}
     });
   }, []);
   // Always pull latest from Firestore on mount (was only loading if localStorage
