@@ -8,12 +8,10 @@ import {
   saveSetting,
 } from '@/utils/storage';
 
-const MASTER_PASSWORD = 'MBBB';
-
 interface AuthContextType {
   isAuthenticated: boolean;
   isLoading: boolean;
-  login: (name: string, password: string) => boolean;
+  login: (name: string, password: string) => Promise<'ok' | 'wrong' | 'offline'>;
   logout: () => void;
 }
 
@@ -33,16 +31,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setIsLoading(false);
   }, []);
 
-  const login = useCallback((name: string, password: string): boolean => {
-    if (!name || password !== MASTER_PASSWORD) return false;
+  // The password is checked by the server (it is not in this bundle). What was
+  // typed is kept locally and sent as the key for the AI routes.
+  const login = useCallback(async (name: string, password: string): Promise<'ok' | 'wrong' | 'offline'> => {
+    if (!name || !password) return 'wrong';
+    let res: Response;
+    try {
+      res = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
+    } catch {
+      return 'offline';
+    }
+    if (res.status === 401) return 'wrong';
+    if (!res.ok) return 'offline';
+    try { localStorage.setItem('bb_key', password); } catch {}
     saveSetting('userName', name);
     setSession(true);
     setIsAuthenticated(true);
     seedInitialData();
-    return true;
+    return 'ok';
   }, []);
 
   const logout = useCallback(() => {
+    try { localStorage.removeItem('bb_key'); } catch {}
     setSession(false);
     setIsAuthenticated(false);
   }, []);

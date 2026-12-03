@@ -1,8 +1,10 @@
+import { appKeyOk, unauthorized } from '@/lib/appAuth';
 import { NextResponse } from 'next/server';
 
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
 
 export async function POST(request: Request) {
+  if (!appKeyOk(request)) return unauthorized();
   if (!ANTHROPIC_API_KEY) {
     return NextResponse.json({ error: 'API key not configured' }, { status: 500 });
   }

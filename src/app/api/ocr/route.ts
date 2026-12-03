@@ -1,8 +1,10 @@
+import { appKeyOk, unauthorized } from '@/lib/appAuth';
 import { NextResponse } from 'next/server';
 
 const GOOGLE_API_KEY = process.env.GOOGLE_VISION_API_KEY;
 
 export async function POST(request: Request) {
+  if (!appKeyOk(request)) return unauthorized();
   if (!GOOGLE_API_KEY) {
     return NextResponse.json({ error: 'Google Vision API key not configured' }, { status: 500 });
   }

@@ -162,6 +162,26 @@ const workoutImages: Record<string, string> = {
 
 type View = 'select' | 'workout' | 'history';
 
+// Elapsed workout time. Its own component so the once-a-second tick re-renders
+// this one label, not every exercise card on the page.
+function ElapsedTimer({ sessionId }: { sessionId: string }) {
+  const [str, setStr] = useState('');
+  useEffect(() => {
+    const startMs = parseInt(sessionId);
+    // No timer for historical sessions (started more than 12h ago).
+    if (isNaN(startMs) || Date.now() - startMs > 12 * 60 * 60 * 1000) { setStr(''); return; }
+    const tick = () => {
+      const sec = Math.floor((Date.now() - startMs) / 1000);
+      setStr(`${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, '0')}`);
+    };
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [sessionId]);
+  if (!str) return null;
+  return <span className="text-xs text-white/40 font-mono data-value">{str}</span>;
+}
+
 export default function TrainingPlanPage() {
   const { isAuthenticated, isLoading } = useAuth();
   const router = useRouter();
@@ -173,7 +193,6 @@ export default function TrainingPlanPage() {
   const [sessionDate, setSessionDate] = useState('');
   const [expandedExercise, setExpandedExercise] = useState<number | null>(null);
   const [saved, setSaved] = useState(false);
-  const [elapsedStr, setElapsedStr] = useState('');
   const [sessions, setSessions] = useState<TrainingSession[]>([]);
   const [expandedSession, setExpandedSession] = useState<string | null>(null);
   const [editingDuration, setEditingDuration] = useState<string | null>(null);
@@ -252,24 +271,33 @@ export default function TrainingPlanPage() {
     }, 1000);
   }, [flushSave]);
 
-  // Flush save on unmount or navigation away
+  // Flush save on unmount or navigation away. Merges with the stored session
+  // (as flushSave does) so fields set elsewhere — "How I feel", the readiness
+  // snapshot, duration — are not wiped by this last write.
   useEffect(() => {
+    const saveNow = () => {
+      if (!debounceRef.current) return;
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+      const id = sessionIdRef.current;
+      const workout = activeWorkoutRef.current;
+      const exs = exercisesRef.current;
+      const date = sessionDateRef.current || localDateStr();
+      if (!id || !workout) return;
+      getTrainingSessions().then(all => {
+        const existing = all.find(s => s.id === id);
+        return saveTrainingSession({ ...(existing || {}), id, date, workoutName: workout, exercises: exs });
+      }).catch(() => {});
+    };
+    // The app going to the background may be the last chance to save: iOS can
+    // kill it there, and the 1s debounce would never fire.
+    const onHide = () => { if (document.visibilityState === 'hidden') saveNow(); };
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', saveNow);
     return () => {
-      if (debounceRef.current) {
-        clearTimeout(debounceRef.current);
-        // Fire-and-forget save on cleanup
-        const id = sessionIdRef.current;
-        const workout = activeWorkoutRef.current;
-        const exs = exercisesRef.current;
-        if (id && workout) {
-          saveTrainingSession({
-            id,
-            date: sessionDateRef.current || localDateStr(),
-            workoutName: workout,
-            exercises: exs,
-          });
-        }
-      }
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', saveNow);
+      saveNow();
     };
   }, []);
 
@@ -342,24 +370,6 @@ export default function TrainingPlanPage() {
     }
   }, [isAuthenticated, isLoading, router]);
 
-  // Elapsed workout timer
-  useEffect(() => {
-    if (!sessionId || !activeWorkout) { setElapsedStr(''); return; }
-    const startMs = parseInt(sessionId);
-    if (isNaN(startMs)) return;
-    // Don't run elapsed timer for historical sessions (started more than 12h ago)
-    const ageMs = Date.now() - startMs;
-    if (ageMs > 12 * 60 * 60 * 1000) { setElapsedStr(''); return; }
-    const tick = () => {
-      const sec = Math.floor((Date.now() - startMs) / 1000);
-      const m = Math.floor(sec / 60);
-      const s = sec % 60;
-      setElapsedStr(`${m}:${s.toString().padStart(2, '0')}`);
-    };
-    tick();
-    const id = setInterval(tick, 1000);
-    return () => clearInterval(id);
-  }, [sessionId, activeWorkout]);
 
 
   useEffect(() => {
@@ -1053,6 +1063,7 @@ export default function TrainingPlanPage() {
       updated[0] = { ...updated[0], name };
       return updated;
     });
+    triggerAutoSave();
   };
 
   const updateCardioDuration = (mins: number) => {
@@ -1061,6 +1072,7 @@ export default function TrainingPlanPage() {
       updated[0] = { ...updated[0], targetReps: `${mins} min` };
       return updated;
     });
+    triggerAutoSave();
   };
 
   const updateCardioCalories = (cals: number | undefined) => {
@@ -1193,8 +1205,8 @@ export default function TrainingPlanPage() {
           <div className="flex items-center justify-between mb-4 -mt-4">
             <p className="text-xs text-white/30">{completedSets}/{totalSets} sets completed</p>
             <div className="flex items-center gap-2">
-              {elapsedStr && (
-                <span className="text-xs text-white/40 font-mono data-value">{elapsedStr}</span>
+              {sessionId && activeWorkout && (
+                <ElapsedTimer sessionId={sessionId} />
               )}
             </div>
           </div>

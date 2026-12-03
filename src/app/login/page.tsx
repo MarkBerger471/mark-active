@@ -11,7 +11,7 @@ export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
 
@@ -20,9 +20,11 @@ export default function LoginPage() {
       return;
     }
 
-    const success = login(name, password);
-    if (success) {
+    const result = await login(name, password);
+    if (result === 'ok') {
       router.push('/');
+    } else if (result === 'offline') {
+      setError('Could not reach the server — check your connection and try again');
     } else {
       setError('Invalid password');
     }

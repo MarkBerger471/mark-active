@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useState, useRef } from 'react';
 import Navigation from '@/components/Navigation';
 import { getMeasurements, saveMeasurement, deleteMeasurement, fileToBase64, getTrainingSessions } from '@/utils/storage';
+import { localDateStr } from '@/utils/dates';
 import { Measurement } from '@/types';
 import SliderField from '@/components/SliderField';
 
@@ -16,14 +17,14 @@ export default function BodyMetrix() {
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const pendingDeleteTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showQuickWeight, setShowQuickWeight] = useState(false);
-  const [quickWeightDate, setQuickWeightDate] = useState(new Date().toISOString().split('T')[0]);
+  const [quickWeightDate, setQuickWeightDate] = useState(localDateStr());
   const [quickWeight, setQuickWeight] = useState('');
   const [editingDate, setEditingDate] = useState<string | null>(null); // tracks inline edit
   const [expandedEntry, setExpandedEntry] = useState<string | null>(null);
   const [expandedPhotos, setExpandedPhotos] = useState<string | null>(null);
 
   // Form state
-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
+  const [date, setDate] = useState(localDateStr());
   const [arms, setArms] = useState('');
   const [chest, setChest] = useState('');
   const [waist, setWaist] = useState('');
@@ -147,7 +148,7 @@ export default function BodyMetrix() {
     // mid-week weight-only entry (which has no subjective values / BF% / etc.)
     const lastFull = [...all].reverse().find(m => !m.weightOnly) ?? null;
     const last = all.length > 0 ? all[all.length - 1] : null;
-    const today = new Date().toISOString().split('T')[0];
+    const today = localDateStr();
     setDate(today);
     setArms(lastFull ? String(lastFull.arms) : '');
     setChest(lastFull ? String(lastFull.chest) : '');
@@ -185,7 +186,7 @@ export default function BodyMetrix() {
 
     // Fetch Oura data to prefill sleep, energy, tiredness — averaged over the
     // window since the last *full* check-in, not since a mid-week weigh-in.
-    const startDate = lastFull ? lastFull.date : new Date(Date.now() - 7 * 86400000).toISOString().split('T')[0];
+    const startDate = lastFull ? lastFull.date : localDateStr(new Date(Date.now() - 7 * 86400000));
     try {
       const res = await fetch(`/api/oura?start_date=${startDate}&end_date=${today}`);
       const json = await res.json();
@@ -263,7 +264,7 @@ export default function BodyMetrix() {
     setMeasurements(await getMeasurements());
     setShowQuickWeight(false);
     setQuickWeight('');
-    setQuickWeightDate(new Date().toISOString().split('T')[0]);
+    setQuickWeightDate(localDateStr());
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -295,7 +296,7 @@ export default function BodyMetrix() {
     };
     // If editing and date changed, delete the old entry first
     if (editingDate && editingDate !== date) {
-      await deleteMeasurement(editingDate);
+      await deleteMeasurement(editingDate, { keepPhotos: true });
     }
     await saveMeasurement(measurement);
     setMeasurements(await getMeasurements());
@@ -631,7 +632,7 @@ export default function BodyMetrix() {
                       // Prefill weight with the most recent reading as a sane starting point.
                       const last = [...measurements].sort((a, b) => b.date.localeCompare(a.date))[0];
                       if (last?.weight) setQuickWeight(String(last.weight));
-                      setQuickWeightDate(new Date().toISOString().split('T')[0]);
+                      setQuickWeightDate(localDateStr());
                       setShowQuickWeight(true);
                       setShowForm(false);
                     } else {

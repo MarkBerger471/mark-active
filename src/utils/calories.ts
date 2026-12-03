@@ -1,4 +1,5 @@
 import { TrainingSession, NutritionMeal, Measurement, NutritionPlan, NutritionPlanVersion } from '@/types';
+import { localDateStr } from '@/utils/dates';
 
 const CARDIO_METS: Record<string, number> = {
   'stairmaster': 9.0,
@@ -115,7 +116,6 @@ export function calcRollingTDEE(
   dailyActivity: Record<string, { activeCalories: number; source?: string }>,
 ): { total: number; training: number; neat: number; sessions: TrainingSession[]; source: string } {
   const now = new Date();
-  const todayStr = now.toISOString().split('T')[0];
   const rollingStart = new Date(now);
   rollingStart.setDate(rollingStart.getDate() - 6);
   return calcWindowTDEE(sessions, bodyWeight, bmr, dailyActivity, rollingStart, now);
@@ -141,8 +141,8 @@ export function calcWindowTDEE(
   start.setHours(0, 0, 0, 0);
   const end = new Date(endDate);
   end.setHours(0, 0, 0, 0);
-  const startStr = start.toISOString().split('T')[0];
-  const endStr = end.toISOString().split('T')[0];
+  const startStr = localDateStr(start);
+  const endStr = localDateStr(end);
   const days = Math.max(1, Math.round((end.getTime() - start.getTime()) / 86400000) + 1);
 
   const rollingSessions = sessions.filter(s => s.date >= startStr && s.date <= endStr);
@@ -155,7 +155,7 @@ export function calcWindowTDEE(
   for (let i = 0; i < days; i++) {
     const d = new Date(start);
     d.setDate(d.getDate() + i);
-    const dayStr = d.toISOString().split('T')[0];
+    const dayStr = localDateStr(d);
     const act = dailyActivity[dayStr];
     if (act && act.activeCalories > 0) {
       if (act.source === 'apple-watch') {
@@ -253,9 +253,9 @@ export function calcDerivedTDEE(
   } else {
     const cutoff = new Date(endRef);
     cutoff.setDate(cutoff.getDate() - windowDays);
-    cutoffStr = cutoff.toISOString().split('T')[0];
+    cutoffStr = localDateStr(cutoff);
   }
-  const endStr = endRef.toISOString().split('T')[0];
+  const endStr = localDateStr(endRef);
   const window = sorted.filter(m => m.date >= cutoffStr && m.date <= endStr);
   if (window.length < 2) return null;
 
@@ -553,7 +553,7 @@ export function calcKalmanTDEE(
   tdeePrior?: number,
 ): KalmanTDEE | null {
   if (!measurements || !intakeKcal) return null;
-  const endStr = (asOfDate ? new Date(asOfDate + 'T00:00:00') : new Date()).toISOString().split('T')[0];
+  const endStr = asOfDate || localDateStr();
   const sorted = [...measurements].filter(m => m.weight).sort((a, b) => a.date.localeCompare(b.date));
   const pts = sorted
     .filter(m => (!startDate || m.date >= startDate) && m.date <= endStr)
@@ -876,9 +876,37 @@ export function calcTdeeSeries(
     // Flag if the plan changed mid-window — that sample mixes intakes
     const cutoff = new Date(date + 'T00:00:00');
     cutoff.setDate(cutoff.getDate() - windowDays);
-    const cutoffStr = cutoff.toISOString().split('T')[0];
+    const cutoffStr = localDateStr(cutoff);
     const planAtStart = getPlanForDate(plan, cutoffStr);
     const planChanged = planAtStart.id !== planAtEnd.id;
     return { date, tdee: result ? result.tdee : null, planChanged };
   });
+}
+
+// ---- Shared headline TDEE (Home and Nutrition must agree) ----
+const TDEE_ANCHOR = '2026-04-12';
+const TDEE_ROLL_CAP_DAYS = 84;
+/** Start of the TDEE window: the anchor date, rolling forward after 84 days. */
+export function tdeeEffectiveStart(nowMs: number = Date.now()): string {
+  const rollCap = new Date(nowMs);
+  rollCap.setDate(rollCap.getDate() - TDEE_ROLL_CAP_DAYS);
+  const rollCapStr = localDateStr(rollCap);
+  return TDEE_ANCHOR > rollCapStr ? TDEE_ANCHOR : rollCapStr;
+}
+
+let headlineMemo: { m: Measurement[]; k: number; day: string; v: number | null } | null = null;
+/** The TDEE shown on Home: Kalman over the anchored window, else the
+ *  regression over the same window. Memoised on its inputs (the Kalman grid
+ *  search is too heavy to repeat on every render). */
+export function headlineTDEE(measurements: Measurement[], weeklyAvgIntakeKcal: number): number | null {
+  const day = localDateStr();
+  if (headlineMemo && headlineMemo.m === measurements && headlineMemo.k === weeklyAvgIntakeKcal && headlineMemo.day === day) return headlineMemo.v;
+  let v: number | null = null;
+  if (measurements.length >= 2 && weeklyAvgIntakeKcal > 0) {
+    const start = tdeeEffectiveStart();
+    const kalman = calcKalmanTDEE(measurements, weeklyAvgIntakeKcal, start, undefined);
+    v = kalman ? kalman.tdee : (calcDerivedTDEE(measurements, weeklyAvgIntakeKcal, 28, undefined, start)?.tdee ?? null);
+  }
+  headlineMemo = { m: measurements, k: weeklyAvgIntakeKcal, day, v };
+  return v;
 }

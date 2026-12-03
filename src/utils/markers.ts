@@ -347,25 +347,33 @@ const UNIT_DEFS: Record<string, UnitDef> = {
   'free psa': { canonical: 'ng/mL', factors: { 'ng/ml': 1, 'ug/l': 1 } },
 };
 
+// Marker keys are built with normalizeName() (punctuation → space), so the
+// table must be looked up by the same normalised form. Keyed as written above,
+// 'vitamin d (25-oh)', 'hs-crp', 'dhea-s', … never matched and those markers
+// were compared across labs without any unit conversion.
+const UNIT_DEFS_BY_KEY: Record<string, UnitDef> = Object.fromEntries(
+  Object.entries(UNIT_DEFS).map(([k, v]) => [normalizeName(k), v]),
+);
+
 export function getUnitDef(markerKey: string): UnitDef | undefined {
-  return UNIT_DEFS[markerKey];
+  return (UNIT_DEFS_BY_KEY[markerKey] ?? UNIT_DEFS_BY_KEY[normalizeName(markerKey)]);
 }
 
 /** Canonical display unit for a marker, or null if none defined. */
 export function canonicalUnit(markerKey: string): string | null {
-  return UNIT_DEFS[markerKey]?.canonical ?? null;
+  return (UNIT_DEFS_BY_KEY[markerKey] ?? UNIT_DEFS_BY_KEY[normalizeName(markerKey)])?.canonical ?? null;
 }
 
 /** True when this raw unit is convertible for this marker. */
 export function knownUnit(markerKey: string, rawUnit: string): boolean {
-  const def = UNIT_DEFS[markerKey];
+  const def = (UNIT_DEFS_BY_KEY[markerKey] ?? UNIT_DEFS_BY_KEY[normalizeName(markerKey)]);
   return !!def && def.factors[normalizeUnit(rawUnit)] != null;
 }
 
 /** Convert a raw value+unit to the marker's canonical unit. Returns null when
  *  the marker has no unit def or the unit isn't recognised (caller keeps raw). */
 export function convertToCanonical(markerKey: string, value: number, rawUnit: string): { value: number; unit: string } | null {
-  const def = UNIT_DEFS[markerKey];
+  const def = (UNIT_DEFS_BY_KEY[markerKey] ?? UNIT_DEFS_BY_KEY[normalizeName(markerKey)]);
   if (!def) return null;
   const f = def.factors[normalizeUnit(rawUnit)];
   if (f == null) return null;

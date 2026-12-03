@@ -5,6 +5,8 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useState, useRef, Fragment } from 'react';
 import Navigation from '@/components/Navigation';
 import { getBloodTests, saveBloodTests, getTrainingSessions, getNutritionPlan, getMeasurements, getSetting, saveSetting } from '@/utils/storage';
+import { localDateStr } from '@/utils/dates';
+import { aiFetch } from '@/utils/aiFetch';
 import { BloodTest, BloodTestValue, TrainingSession, NutritionPlan } from '@/types';
 import EmptyState from '@/components/EmptyState';
 import ReactMarkdown from 'react-markdown';
@@ -505,7 +507,7 @@ export default function VitalsPage() {
   const [loaded, setLoaded] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
   const [pasteText, setPasteText] = useState('');
-  const [testDate, setTestDate] = useState(new Date().toISOString().split('T')[0]);
+  const [testDate, setTestDate] = useState(localDateStr());
   const [testLabel, setTestLabel] = useState('');
   const [parsedValues, setParsedValues] = useState<BloodTestValue[]>([]);
   const [expandedTest, setExpandedTest] = useState<string | null>(null);
@@ -537,14 +539,14 @@ export default function VitalsPage() {
     }
     setPopup({ title: marker, content: '', loading: true });
     try {
-      const res = await fetch('/api/explain-marker', {
+      const res = await aiFetch('/api/explain-marker', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ marker, mode: 'explain' }),
       });
       const json = await res.json();
       const text = json.explanation || 'No explanation available.';
-      saveCache(cacheKey, text);
+      if (res.ok && json.explanation) saveCache(cacheKey, text);
       setPopup({ title: marker, content: text, loading: false });
     } catch {
       setPopup({ title: marker, content: 'Failed to load explanation.', loading: false });
@@ -560,14 +562,14 @@ export default function VitalsPage() {
     }
     setPopup({ title: `${v.name} — ${direction}`, content: '', loading: true });
     try {
-      const res = await fetch('/api/explain-marker', {
+      const res = await aiFetch('/api/explain-marker', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ marker: v.name, value: v.value, unit: v.unit, refMin: v.refMin, refMax: v.refMax, flag: v.flag, mode: 'diagnose' }),
       });
       const json = await res.json();
       const text = json.explanation || 'No explanation available.';
-      saveCache(cacheKey, text);
+      if (res.ok && json.explanation) saveCache(cacheKey, text);
       setPopup({ title: `${v.name} — ${direction}`, content: text, loading: false });
     } catch {
       setPopup({ title: `${v.name} — ${direction}`, content: 'Failed to load explanation.', loading: false });
@@ -604,7 +606,7 @@ export default function VitalsPage() {
   const lookupMed = async (idx: number) => {
     setLookingUpMed(idx);
     try {
-      const res = await fetch('/api/med-lookup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: medicines[idx].name }) });
+      const res = await aiFetch('/api/med-lookup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: medicines[idx].name }) });
       if (res.ok) {
         const info = await res.json();
         const next = [...medicines];
@@ -710,7 +712,7 @@ export default function VitalsPage() {
         // PDF/images: Google Vision OCR → Claude parsing
         const formData = new FormData();
         formData.append('file', file);
-        const res = await fetch('/api/parse-bloodtest', { method: 'POST', body: formData });
+        const res = await aiFetch('/api/parse-bloodtest', { method: 'POST', body: formData });
         const json = await res.json();
 
         if (!res.ok) {
@@ -946,7 +948,7 @@ export default function VitalsPage() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `blood-tests-backup-${new Date().toISOString().split('T')[0]}.json`;
+    a.download = `blood-tests-backup-${localDateStr()}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -970,7 +972,7 @@ export default function VitalsPage() {
 
   // Derived lifestyle values
   const now7 = new Date();
-  const weekAgoStr = new Date(now7.getTime() - 7 * 86400000).toISOString().split('T')[0];
+  const weekAgoStr = localDateStr(new Date(now7.getTime() - 7 * 86400000));
   const recentSessions = trainingSessions.filter(s => {
     if (s.date < weekAgoStr) return false;
     if (s.workoutName === 'Cardio') {
@@ -1017,7 +1019,7 @@ export default function VitalsPage() {
       const previousTests = tests.filter(t => t.id !== test.id && t.date < test.date).slice(0, 3).map(t => ({
         date: t.date, label: t.label, values: t.values,
       }));
-      const res = await fetch('/api/analyse-bloodtest', {
+      const res = await aiFetch('/api/analyse-bloodtest', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ values: test.values, lifestyle: getLifestyleContext(), previousTests }),
@@ -1585,7 +1587,7 @@ export default function VitalsPage() {
                             e.stopPropagation();
                             const updated = tests.map(t => t.id === test.id ? { ...t, analysis: undefined } : t);
                             setTests(updated);
-                            await saveBloodTests(updated);
+                            await saveBloodTests(updated, { clearedAnalysisIds: [test.id] });
                           }}
                           className="text-xs text-white/20 hover:text-red-400 px-2 py-1"
                         >

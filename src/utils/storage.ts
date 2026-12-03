@@ -18,7 +18,16 @@ async function loadFb() {
   };
 }
 let _fb: ReturnType<typeof loadFb> | null = null;
-function fb() { return (_fb ??= loadFb()); }
+// A failed load (offline with the chunk uncached, a 404 after a deploy) must
+// not be remembered: it blocked every sync until a full reload.
+function fb() {
+  if (!_fb) {
+    const p = loadFb();
+    p.catch(() => { if (_fb === p) _fb = null; });
+    _fb = p;
+  }
+  return _fb;
+}
 import {
   getAllMeasurements as idbGetMeasurements,
   putMeasurement as idbPutMeasurement,
@@ -33,6 +42,8 @@ import {
   putSettingLocal as idbPutSetting,
   deleteSettingLocal as idbDeleteSetting,
   addPendingSync,
+  putPendingSync,
+  putPendingPhoto,
   getAllPendingSync,
   deletePendingSync,
   addPendingPhoto,
@@ -69,14 +80,18 @@ function backgroundRefreshMeasurements() {
       const localItems = await idbGetMeasurements();
       const localMap = new Map(localItems.map(m => [m.date, m]));
 
+      // Dates with photos still waiting to upload: the local copy holds the
+      // only image data, so the (photo-less) remote copy must not replace it.
+      const photoDates = new Set((await getAllPendingPhotos()).map(p => p.measurementDate));
+
       // Pull remote items that are newer or missing locally
       for (const m of remoteItems) {
         const pending = await hasPendingSyncFor('measurements', m.date);
-        if (pending) continue;
+        if (pending || photoDates.has(m.date)) continue;
         const local = localMap.get(m.date);
         const remoteTs = m.lastModified || 0;
         const localTs = local?.lastModified || 0;
-        if (!local || remoteTs >= localTs) {
+        if (!local || remoteTs > localTs) {
           await idbPutMeasurement(m);
         }
       }
@@ -99,8 +114,14 @@ function backgroundRefreshMeasurements() {
   })(), 2000);
 }
 
+// At most one full-collection read a minute: the workout autosave calls
+// getTrainingSessions() about once a second, and each call used to trigger a
+// read of every session plus an IndexedDB scan per session.
+let lastSessionsRefresh = 0;
 function backgroundRefreshSessions() {
   if (typeof window === 'undefined' || !navigator.onLine) return;
+  if (Date.now() - lastSessionsRefresh < 60 * 1000) return;
+  lastSessionsRefresh = Date.now();
   setTimeout(() => (async () => {
     try {
       const { db, collection, getDocs, setDoc, doc } = await fb();
@@ -108,15 +129,16 @@ function backgroundRefreshSessions() {
       const remoteItems = snap.docs.map(d => d.data() as TrainingSession);
       const localItems = await idbGetSessions();
       const localMap = new Map(localItems.map(s => [s.id, s]));
+      const pendingIds = new Set((await getAllPendingSync()).filter(e => e.collection === 'trainingSessions').map(e => e.docId));
 
       // Pull remote sessions not in local
       for (const s of remoteItems) {
-        const pending = await hasPendingSyncFor('trainingSessions', s.id);
+        const pending = pendingIds.has(s.id);
         if (!pending) {
           const local = localMap.get(s.id);
           const remoteTs = (s as TrainingSession & { lastModified?: number }).lastModified || 0;
           const localTs = (local as TrainingSession & { lastModified?: number })?.lastModified || 0;
-          if (!local || remoteTs >= localTs) {
+          if (!local || remoteTs > localTs) {
             await idbPutSession(s);
           }
         }
@@ -126,7 +148,7 @@ function backgroundRefreshSessions() {
       const remoteIds = new Set(remoteItems.map(s => s.id));
       for (const s of localItems) {
         if (!remoteIds.has(s.id)) {
-          const pending = await hasPendingSyncFor('trainingSessions', s.id);
+          const pending = pendingIds.has(s.id);
           if (!pending) {
             try { await setDoc(doc(db, 'trainingSessions', s.id), stripUndefined(s)); } catch {}
           }
@@ -331,7 +353,9 @@ export async function saveMeasurement(measurement: Measurement) {
   flushSyncQueue();
 }
 
-export async function deleteMeasurement(date: string) {
+// keepPhotos: used when an entry is MOVED to another date. Its photo URLs still
+// point at photos/<old date>/…, so deleting those files broke every photo.
+export async function deleteMeasurement(date: string, opts: { keepPhotos?: boolean } = {}) {
   // Cancel any pending photo uploads for this measurement
   try {
     const pending = await getAllPendingPhotos();
@@ -342,7 +366,7 @@ export async function deleteMeasurement(date: string) {
     }
   } catch {}
   // Delete photos from Firebase Storage (best effort — don't block deletion if it fails)
-  try {
+  if (!opts.keepPhotos) try {
     const all = await idbGetMeasurements();
     const m = all.find(x => x.date === date);
     if (m?.photos) {
@@ -386,12 +410,8 @@ export async function getTrainingSessions(): Promise<TrainingSession[]> {
 
 // Local-date YYYY-MM-DD (not UTC). Avoids "session saved before UTC midnight
 // shows as yesterday" bug for users east of UTC.
-export function localDateStr(d: Date = new Date()): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
+export { localDateStr } from '@/utils/dates';
+import { localDateStr } from '@/utils/dates';
 
 export async function saveTrainingSession(session: TrainingSession) {
   const allLocal = await idbGetSessions();
@@ -725,7 +745,7 @@ export function getDefaultNutritionPlan(): NutritionPlanVersion {
 
   return {
     id: Date.now().toString(),
-    startDate: new Date().toISOString().split('T')[0],
+    startDate: localDateStr(),
     trainingDay,
     restDay,
     emptyStomach: ['Glutamine 5 g', 'Greens superfood 1 scoop', 'Lemon juice 20 ml', 'Apple vinegar 10 ml', 'NAC 600 mg', 'BCAA 1 scoop'],
@@ -758,14 +778,16 @@ export async function saveNutritionPlan(plan: NutritionPlan) {
 }
 
 // Check if Firestore has a nutrition plan — used to avoid overwriting remote data with default
-export async function nutritionPlanExistsRemotely(): Promise<boolean> {
-  if (typeof window === 'undefined' || !navigator.onLine) return false;
+// Returns null when it could not be checked (offline, read failed). Callers
+// must treat null as "might exist" and never write a default over it.
+export async function nutritionPlanExistsRemotely(): Promise<boolean | null> {
+  if (typeof window === 'undefined' || !navigator.onLine) return null;
   try {
     const { db, getDoc, doc } = await fb();
     const snap = await getDoc(doc(db, 'nutrition', 'plan'));
     return snap.exists() && !!snap.data().current;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -825,7 +847,10 @@ export async function getBloodTests(): Promise<import('@/types').BloodTest[]> {
   }
 }
 
-export async function saveBloodTests(tests: import('@/types').BloodTest[]) {
+// An analysis doc is deleted only when its test was removed or when the caller
+// names it in clearedAnalysisIds ("Del Report"). A test that merely has no
+// analysis in memory (not loaded — offline, failed read) keeps its report.
+export async function saveBloodTests(tests: import('@/types').BloodTest[], opts: { clearedAnalysisIds?: string[] } = {}) {
   type T = import('@/types').BloodTest;
   // Strip analysis HTML out of each test before serializing the slim list.
   const slim: T[] = tests.map(t => {
@@ -848,7 +873,7 @@ export async function saveBloodTests(tests: import('@/types').BloodTest[]) {
   }
   for (const p of prev) {
     const next = newById.get(p.id);
-    if (!next || !next.analysis) {
+    if (!next || (opts.clearedAnalysisIds || []).includes(p.id)) {
       // Test was deleted, or its report was cleared via Del Report.
       await saveSetting(bloodAnalysisKey(p.id), null);
     }
@@ -867,21 +892,39 @@ export function fileToBase64(file: File): Promise<string> {
   });
 }
 
-// Sync queue flush — push pending changes to Firestore
+// Sync queue flush — push pending changes to Firestore.
+// Nothing is ever dropped: a write that fails stays queued and is retried with
+// a growing delay (5s … 10 min). Older queued writes to the same document are
+// skipped in favour of the newest one.
 let flushing = false;
+let flushAgain = false;
+const backoffMs = (attempts: number) => Math.min(10 * 60 * 1000, 5000 * 2 ** Math.min(attempts - 1, 7));
 
 export async function flushSyncQueue() {
-  if (typeof window === 'undefined' || !navigator.onLine || flushing) return;
+  if (typeof window === 'undefined' || !navigator.onLine) return;
+  // A save made while a flush is running would otherwise wait for the next
+  // unrelated save: remember it and run once more when this pass ends.
+  if (flushing) { flushAgain = true; return; }
   flushing = true;
 
   try {
     const { db, doc, setDoc, deleteDoc, getDoc, storage, ref, uploadString, getDownloadURL } = await fb();
+    const now = Date.now();
     // Flush pending data writes
     const entries = await getAllPendingSync();
     const sorted = entries.sort((a, b) => a.timestamp - b.timestamp);
+    const newest = new Map<string, number>();
+    sorted.forEach((e, i) => newest.set(`${e.collection}/${e.docId}`, i));
 
-    for (const entry of sorted) {
+    for (let i = 0; i < sorted.length; i++) {
+      const entry = sorted[i];
       try {
+        // Superseded by a later write to the same document — don't replay it.
+        if (newest.get(`${entry.collection}/${entry.docId}`) !== i) {
+          if (entry.id != null) await deletePendingSync(entry.id);
+          continue;
+        }
+        if (((entry as { nextTry?: number }).nextTry || 0) > now) continue;
         if (entry.operation === 'set') {
           await setDoc(doc(db, entry.collection, entry.docId), entry.data);
         } else if (entry.operation === 'delete') {
@@ -889,16 +932,10 @@ export async function flushSyncQueue() {
         }
         if (entry.id != null) await deletePendingSync(entry.id);
       } catch (e) {
-        console.error('Sync failed for entry:', entry, e);
-        // Don't block other entries — increment attempt counter, drop after 5 tries
-        const attempts = ((entry as { attempts?: number }).attempts || 0) + 1;
+        console.error('Sync failed for entry (kept for retry):', entry.collection, entry.docId, e);
+        const attempts = (entry.attempts || 0) + 1;
         if (entry.id != null) {
-          await deletePendingSync(entry.id);
-          if (attempts < 5) {
-            await addPendingSync({ ...entry, attempts });
-          } else {
-            console.warn('Dropping sync entry after 5 failed attempts:', entry);
-          }
+          try { await putPendingSync({ ...entry, attempts, nextTry: Date.now() + backoffMs(attempts) }); } catch {}
         }
         continue;
       }
@@ -908,38 +945,36 @@ export async function flushSyncQueue() {
     const photos = await getAllPendingPhotos();
     for (const photo of photos.sort((a, b) => a.timestamp - b.timestamp)) {
       try {
+        if (((photo as { nextTry?: number }).nextTry || 0) > now) continue;
         const storageRef = ref(storage, `photos/${photo.measurementDate}/${photo.angle}.jpg`);
         await uploadString(storageRef, photo.base64, 'data_url');
         const url = await getDownloadURL(storageRef);
 
-        // Update measurement doc with photo URL
+        // Update measurement doc with photo URL. If the doc isn't there yet the
+        // URL has nowhere to live — keep the photo queued and try again.
         const measurementSnap = await getDoc(doc(db, 'measurements', photo.measurementDate));
-        if (measurementSnap.exists()) {
-          const data = measurementSnap.data() as Measurement;
-          const photos = { ...data.photos, [photo.angle]: url };
-          await setDoc(doc(db, 'measurements', photo.measurementDate), { ...data, photos });
-          // Also update IDB
-          await idbPutMeasurement({ ...data, photos });
-        }
+        if (!measurementSnap.exists()) throw new Error('measurement not synced yet');
+        const data = measurementSnap.data() as Measurement;
+        await setDoc(doc(db, 'measurements', photo.measurementDate), { ...data, photos: { ...data.photos, [photo.angle]: url } });
+        // Locally, change ONLY this angle: the other angles may still be
+        // un-uploaded base64, and the entry may have been edited meanwhile.
+        const local = (await idbGetMeasurements()).find(x => x.date === photo.measurementDate);
+        const base = local ?? data;
+        await idbPutMeasurement({ ...base, photos: { ...base.photos, [photo.angle]: url } });
 
         if (photo.id != null) await deletePendingPhoto(photo.id);
       } catch (e) {
-        console.error('Photo sync failed:', photo, e);
-        // Don't block other photos — drop after 5 attempts
-        const attempts = ((photo as { attempts?: number }).attempts || 0) + 1;
+        console.error('Photo sync failed (kept for retry):', photo.measurementDate, photo.angle, e);
+        const attempts = (photo.attempts || 0) + 1;
         if (photo.id != null) {
-          await deletePendingPhoto(photo.id);
-          if (attempts < 5) {
-            await addPendingPhoto({ ...photo, attempts });
-          } else {
-            console.warn('Dropping photo upload after 5 failed attempts:', photo.measurementDate, photo.angle);
-          }
+          try { await putPendingPhoto({ ...photo, attempts, nextTry: Date.now() + backoffMs(attempts) }); } catch {}
         }
         continue;
       }
     }
   } finally {
     flushing = false;
+    if (flushAgain) { flushAgain = false; setTimeout(() => { flushSyncQueue(); }, 0); }
   }
 }
 

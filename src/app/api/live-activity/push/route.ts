@@ -149,6 +149,9 @@ function sendApns(token: string, body: object, kind: 'liveactivity' | 'backgroun
   });
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let lastInsulin: { at: number; data: any } | null = null;
+
 export async function GET(req: Request) {
   if (!checkWidgetKey(req)) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
   if (!process.env.APNS_P8 || !process.env.APNS_KEY_ID || !process.env.APNS_TEAM_ID || !process.env.APP_BUNDLE_ID) {
@@ -161,7 +164,7 @@ export async function GET(req: Request) {
     // no-store: this runs once a minute from cron, so it should read the origin
     // rather than inherit up to 30s of edge-cache age on top of the push delay.
     fetch(`${origin}/api/glucose`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
-    fetch(`${origin}/api/insulin-summary${keyQ}`).then(r => r.json()).catch(() => null),
+    fetch(`${origin}/api/insulin-summary${keyQ}`).then(r => (r.ok ? r.json() : null)).catch(() => null),
     getDoc(doc(db, 'settings', 'live_activity_tokens')),
     getDoc(doc(db, 'settings', 'device_token')),
   ]);
@@ -188,6 +191,14 @@ export async function GET(req: Request) {
   const cur = g?.current;
   if (!cur?.value) return NextResponse.json({ error: 'no glucose' }, { status: 502 });
 
+  // Insulin summary unavailable: never push "IOB 0" for it. Reuse the last
+  // known summary for up to 15 min (slightly overstates IOB, the safe side);
+  // with nothing to reuse, skip this push and let the next run try again.
+  let insulin = ins && typeof ins.iob === 'number' ? ins : null;
+  if (insulin) lastInsulin = { at: Date.now(), data: insulin };
+  else if (lastInsulin && Date.now() - lastInsulin.at < 15 * 60 * 1000) insulin = lastInsulin.data;
+  if (!insulin) return NextResponse.json({ error: 'insulin summary unavailable', widgets }, { status: 502 });
+
   // Last 6h for the mini graph. LibreLinkUp's graph series is 5-min points that
   // trail real time by 15-20 min, so append the live reading — otherwise the
   // graph ends well before the number shown next to it.
@@ -203,9 +214,9 @@ export async function GET(req: Request) {
     mmol: cur.valueMmol,
     trend: cur.trend,
     epoch: cur.epoch,              // reading time (ms) → the widget shows its age
-    iob: ins?.iob ?? 0,
-    diaHours: ins?.diaHours ?? 4,  // for IOB time-left
-    lastDose: ins?.lastDose ?? null, // {units, meal, carbs, glucoseBefore, timestamp}
+    iob: insulin.iob,
+    diaHours: insulin.diaHours ?? 4,  // for IOB time-left
+    lastDose: insulin.lastDose ?? null, // {units, meal, carbs, glucoseBefore, timestamp}
     history: downsample(recent, 24), // compact 6h graph, ~24 pts
   };
   // Stale is tied to the READING's age, not to when we pushed: if the sensor or

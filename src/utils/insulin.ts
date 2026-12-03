@@ -166,8 +166,12 @@ export function calcIOB(doses: InsulinDose[], now: Date, diaHours: number): numb
   let iob = 0;
   const nowMs = now.getTime();
   for (const d of doses) {
-    const elapsedH = (nowMs - new Date(d.timestamp).getTime()) / 3600000;
-    if (elapsedH < 0 || elapsedH >= diaHours) continue;
+    const rawH = (nowMs - new Date(d.timestamp).getTime()) / 3600000;
+    // The caller's clock only ticks every 10-30s, so a dose logged a moment ago
+    // can look slightly "in the future". Count it in full rather than skip it.
+    if (!isFinite(rawH) || rawH < -5 / 60) continue;
+    const elapsedH = Math.max(0, rawH);
+    if (elapsedH >= diaHours) continue;
     const remaining = 1 - elapsedH / diaHours;
     iob += d.actualUnits * remaining;
   }
@@ -219,8 +223,20 @@ export function calcBolus(opts: {
   const isf = (block === 'morning' ? settings.isfMorning : settings.isfEvening) * sf;
   const warnings: string[] = [];
 
-  const stale = glucoseAgeMin > 15;
-  if (stale) warnings.push(`Glucose reading is ${Math.round(glucoseAgeMin)} min old — refresh before dosing.`);
+  // Setup values that make the maths meaningless (0, empty, NaN) must never
+  // turn into a dose: carbs / 0 is Infinity, which used to show the max dose.
+  const pos = (x: number) => typeof x === 'number' && isFinite(x) && x > 0;
+  if (!pos(icr) || !pos(isf) || !pos(settings.diaHours) || !pos(settings.maxDose)) {
+    return {
+      proposed: 0, block, lockout: true, stale: false,
+      breakdown: { carbBolus: 0, correctionBolus: 0, trendAdjPct: 0, iob: 0, icr: 0, isf: 0, sensitivityFactor: sf },
+      warnings: ['Setup is incomplete — ICR, ISF, DIA and max dose must all be above 0. Open setup and fix them.'],
+    };
+  }
+
+  // Unknown or impossible age (unparseable time, reading "from the future")
+  // counts as stale rather than fresh.
+  const stale = !isFinite(glucoseAgeMin) || glucoseAgeMin > 15 || glucoseAgeMin < -2;
 
   // Low glucose: never CORRECT into a low, but if a meal is being logged still
   // show its carb-coverage dose (you're about to eat) — just flag the low.
@@ -233,10 +249,19 @@ export function calcBolus(opts: {
   // to eat lifts you out of the low). In-range → no correction. The final
   // proposal is floored at 0, so a negative correction can only ever REDUCE the
   // dose — it never injects "negative" insulin.
-  const correctionBolus =
+  const rawCorrection =
     glucose > settings.targetHigh ? (glucose - settings.targetMid) / isf :
     glucose < settings.targetLow  ? (glucose - settings.targetMid) / isf :
     0;
+  // An old reading must not ADD insulin: drop a positive correction when stale
+  // (a negative one only reduces the dose, so it stays).
+  const correctionBolus = stale && rawCorrection > 0 ? 0 : rawCorrection;
+  if (stale) {
+    const age = isFinite(glucoseAgeMin) && glucoseAgeMin >= 0 ? `${Math.round(glucoseAgeMin)} min old` : 'of unknown age';
+    warnings.push(rawCorrection > 0
+      ? `Glucose reading is ${age} — correction left out, carbs only. Refresh before dosing.`
+      : `Glucose reading is ${age} — refresh before dosing.`);
+  }
 
   if (low) {
     if (carbBolus <= 0) {

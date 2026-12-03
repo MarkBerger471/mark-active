@@ -14,22 +14,27 @@ import { checkWidgetKey } from '@/lib/widgetAuth';
 // that stays in the app.
 export const dynamic = 'force-dynamic';
 
+// A failed READ throws (the caller answers 503): returning the fallback would
+// report "IOB 0" on the lock screen while insulin is still active. Only a
+// missing or malformed document falls back.
 async function readJsonSetting<T>(key: string, fallback: T): Promise<T> {
-  try {
-    const snap = await getDoc(doc(db, 'settings', key));
-    if (!snap.exists()) return fallback;
-    const raw = snap.data().value;
-    if (typeof raw !== 'string') return fallback;
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
+  const snap = await getDoc(doc(db, 'settings', key));
+  if (!snap.exists()) return fallback;
+  const raw = snap.data().value;
+  if (typeof raw !== 'string') return fallback;
+  try { return JSON.parse(raw) as T; } catch { return fallback; }
 }
 
 export async function GET(req: Request) {
   if (!checkWidgetKey(req)) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
-  const log = await readJsonSetting<InsulinEvent[]>('insulin_log', []);
-  const stored = await readJsonSetting<Partial<InsulinSettings>>('insulin_settings', {});
+  let log: InsulinEvent[];
+  let stored: Partial<InsulinSettings>;
+  try {
+    log = await readJsonSetting<InsulinEvent[]>('insulin_log', []);
+    stored = await readJsonSetting<Partial<InsulinSettings>>('insulin_settings', {});
+  } catch {
+    return NextResponse.json({ error: 'insulin data unavailable' }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+  }
   const settings: InsulinSettings = { ...DEFAULT_INSULIN_SETTINGS, ...stored };
 
   const doses = (Array.isArray(log) ? log : []).filter(

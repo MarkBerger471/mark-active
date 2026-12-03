@@ -1,3 +1,4 @@
+import { appKeyOk, unauthorized } from '@/lib/appAuth';
 import { NextResponse } from 'next/server';
 
 const GOOGLE_API_KEY = process.env.GOOGLE_VISION_API_KEY;
@@ -112,6 +113,7 @@ ${ocrText}`,
 }
 
 export async function POST(request: Request) {
+  if (!appKeyOk(request)) return unauthorized();
   try {
     const formData = await request.formData();
     const file = formData.get('file') as File;

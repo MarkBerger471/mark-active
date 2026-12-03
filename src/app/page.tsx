@@ -2,12 +2,13 @@
 
 import { useAuth } from '@/contexts/AuthContext';
 import { useRouter } from 'next/navigation';
-import { useEffect, useState, useRef, useMemo } from 'react';
+import { useEffect, useState, useRef, useMemo, useCallback } from 'react';
 import Navigation from '@/components/Navigation';
 
 import { getMeasurements, getSetting, getSettingRemote, saveSetting, getTrainingSessions, getNutritionPlan } from '@/utils/storage';
+import { localDateStr } from '@/utils/dates';
 import { Measurement, TrainingSession, NutritionPlan } from '@/types';
-import { calcSessionCalories, calcRollingTDEE, calcDerivedTDEE, calcKalmanTDEE, calcWeeklyIntake, calcTdeeSeries } from '@/utils/calories';
+import { calcSessionCalories, calcRollingTDEE, calcDerivedTDEE, calcKalmanTDEE, calcWeeklyIntake, calcTdeeSeries, tdeeEffectiveStart } from '@/utils/calories';
 import { DumbbellIcon } from '@/components/BackgroundEffects';
 import AnimatedNumber from '@/components/AnimatedNumber';
 import Sparkline from '@/components/Sparkline';
@@ -33,16 +34,6 @@ type Phase = 'bulking' | 'cutting';
 // cards must use this so they show the same number. The window grows day by
 // day from this anchor until it exceeds 12 weeks, at which point the older
 // data starts rolling off (anchor effectively walks forward).
-const TDEE_ANCHOR = '2026-04-12';
-const TDEE_ROLL_CAP_DAYS = 84;
-// Pass a stable timestamp (e.g. the per-mount `nowTs`) to keep callers pure —
-// lets useMemo optimize and avoids Date.now() during render.
-function tdeeEffectiveStart(nowMs: number = Date.now()): string {
-  const rollCap = new Date(nowMs);
-  rollCap.setDate(rollCap.getDate() - TDEE_ROLL_CAP_DAYS);
-  const rollCapStr = rollCap.toISOString().split('T')[0];
-  return TDEE_ANCHOR > rollCapStr ? TDEE_ANCHOR : rollCapStr;
-}
 
 interface SleepDay {
   day: string;
@@ -77,8 +68,15 @@ export default function Dashboard() {
   // previous full measurement.
   const [previousWeightMeasurement, setPreviousWeightMeasurement] = useState<Measurement | null>(null);
   const [showPhotos, setShowPhotos] = useState(false);
-  const [phase, setPhase] = useState<Phase>('bulking');
+  // Start from the last known phase (mirrored in localStorage) so a cut
+  // doesn't open as a bulk and flip a moment later.
+  const [phase, setPhase] = useState<Phase>(() => {
+    try { const v = localStorage.getItem('phase_cache'); if (v === 'bulking' || v === 'cutting') return v; } catch {}
+    return 'bulking';
+  });
   const [targetWeight, setTargetWeight] = useState<number | null>(null);
+  // Set by the data effect; lets the insulin card's refresh button really fetch.
+  const refreshGlucoseRef = useRef<((force?: boolean) => Promise<unknown>) | null>(null);
   const [showTargetInput, setShowTargetInput] = useState(false);
   const [targetInput, setTargetInput] = useState('');
   const [sleepData, setSleepData] = useState<SleepDay[]>([]);
@@ -90,9 +88,13 @@ export default function Dashboard() {
   // force-restarted. A standalone/Capacitor app stays open for hours — a
   // per-mount stamp is NOT accurate enough.
   const [nowTs, setNowTs] = useState(() => Date.now());
+  const onInsulinRefresh = useCallback(() => {
+    setNowTs(Date.now());
+    return refreshGlucoseRef.current ? refreshGlucoseRef.current(true) : Promise.resolve();
+  }, []);
 
   // Subjective readiness — stored per day, synced to Firestore
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = localDateStr();
   const subjKey = `subj_${todayStr}`;
   const [subjective, setSubjective] = useState<{ energy: number; soreness: number; motivation: number } | null>(null);
   useEffect(() => {
@@ -124,19 +126,23 @@ export default function Dashboard() {
   // the 5-point sparkline). Memoise once, keyed only on the data that changes
   // it, so unrelated re-renders (glucose refresh, sleep taps, insulin edits)
   // don't re-run the filter.
+  // Keyed on the calendar day: nowTs ticks every 10-30s and must not re-run
+  // the Kalman grid search and six regressions each time.
+  const dayKey = localDateStr(new Date(nowTs));
   const tdeeModel = useMemo(() => {
     if (!nutritionPlan || measurements.length < 2) return null;
     const meals = nutritionPlan.current.trainingDay.meals;
     const intake = calcWeeklyIntake(nutritionPlan.current.trainingDay.macros.kcal, meals).weeklyAvgKcal;
-    const start = tdeeEffectiveStart(nowTs);
+    const dayTs = new Date(dayKey + 'T12:00:00').getTime();
+    const start = tdeeEffectiveStart(dayTs);
     const kalman = calcKalmanTDEE(measurements, intake, start, undefined);
     const derived = calcDerivedTDEE(measurements, intake, 28, undefined, start);
     const series = [4, 3, 2, 1, 0].map(w => {
-      const date = new Date(nowTs - w * 7 * 86400000).toISOString().split('T')[0];
+      const date = localDateStr(new Date(dayTs - w * 7 * 86400000));
       return { date, tdee: calcDerivedTDEE(measurements, intake, 28, date, start)?.tdee ?? null };
     });
     return { intake, kalman, derived, series, start };
-  }, [measurements, nutritionPlan, nowTs]);
+  }, [measurements, nutritionPlan, dayKey]);
 
   // User-set macro targets from the Nutrition plan (Target row). Falls back to
   // computed defaults below when null (first-load before Firestore returns).
@@ -222,7 +228,7 @@ export default function Dashboard() {
           setPreviousWeightMeasurement(prevWeight);
         }
       });
-      getSetting('phase').then(v => { if (v) setPhase(v as Phase); });
+      getSetting('phase').then(v => { if (v) { setPhase(v as Phase); try { localStorage.setItem('phase_cache', v); } catch {} } });
       getSetting('targetWeight').then(v => { if (v) setTargetWeight(parseFloat(v)); });
       getTrainingSessions().then(setTrainingSessions);
       getNutritionPlan().then(p => { if (p && 'current' in p) setNutritionPlan(p as NutritionPlan); });
@@ -268,6 +274,7 @@ export default function Dashboard() {
     };
 
     let lastGlucoseEpoch = 0;   // sensor time of the newest reading we hold
+    let cancelled = false;      // set on unmount: stops the poll loop for good
     const refreshGlucose = (force = false) => {
       if (!force && fresh('glucose_cache', 60 * 1000)) return Promise.resolve();
       return fetch('/api/glucose').then(r => r.json()).then(d => {
@@ -279,6 +286,8 @@ export default function Dashboard() {
         }
       }).catch(() => {});
     };
+
+    refreshGlucoseRef.current = refreshGlucose;
 
     const refreshAll = (force = false) => {
       refreshIDB();
@@ -299,11 +308,15 @@ export default function Dashboard() {
     // also ticks nowTs (IOB decay + the glucose-age label).
     let glucoseTimer: ReturnType<typeof setTimeout>;
     const scheduleGlucose = () => {
+      // Without this the fetch's .finally re-armed the timer after the page was
+      // left, and the loop kept polling in the background (one more per visit).
+      if (cancelled) return;
       const age = lastGlucoseEpoch ? Date.now() - lastGlucoseEpoch : 0;
       const delay = !lastGlucoseEpoch || age > 3 * 60 * 1000
         ? 30 * 1000
         : Math.min(30 * 1000, Math.max(10 * 1000, 75 * 1000 - age));
       glucoseTimer = setTimeout(() => {
+        if (cancelled) return;
         setNowTs(Date.now());
         refreshGlucose(true).finally(scheduleGlucose);
       }, delay);
@@ -314,7 +327,14 @@ export default function Dashboard() {
     // so on return we must both advance the clock (IOB is otherwise stuck at the
     // pre-background value) AND force-refresh glucose. This is the path that was
     // failing — the user had to force-quit to un-stick stale IOB/glucose.
-    const onResume = () => { setNowTs(Date.now()); refreshAll(); refreshGlucose(true); };
+    // visibilitychange, focus and pageshow can all fire for ONE resume — run once.
+    let lastResume = 0;
+    const onResume = () => {
+      const t = Date.now();
+      if (t - lastResume < 1500) return;
+      lastResume = t;
+      setNowTs(t); refreshIDB(); refreshSleep(); refreshActivity(); refreshGlucose(true);
+    };
     const onFocus = () => onResume();
     const onVisibility = () => { if (document.visibilityState === 'visible') onResume(); };
     document.addEventListener('visibilitychange', onVisibility);
@@ -322,6 +342,8 @@ export default function Dashboard() {
     // pageshow fires on bfcache restore where focus/visibilitychange may not.
     window.addEventListener('pageshow', onFocus);
     return () => {
+      cancelled = true;
+      refreshGlucoseRef.current = null;
       clearTimeout(glucoseTimer);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('pageshow', onFocus);
@@ -332,6 +354,7 @@ export default function Dashboard() {
   const togglePhase = () => {
     const next = phase === 'bulking' ? 'cutting' : 'bulking';
     setPhase(next);
+    try { localStorage.setItem('phase_cache', next); } catch {}
     saveSetting('phase', next);
   };
 
@@ -456,7 +479,7 @@ export default function Dashboard() {
               // Include sum of activeCalories + bodyWeight + bmr in cache key to avoid stale TDEE
               // when activity source flips (oura ↔ apple-watch) or when weight/BMR changes
               const activitySum = Object.values(dailyActivity).reduce((s, a) => s + (a.activeCalories || 0), 0);
-              const nbCacheKey = `nb_${new Date().toISOString().split('T')[0]}_${dailyKcal}_${trainingSessions.length}_${Object.keys(dailyActivity).length}_${activitySum}_${bmr}_${bodyWeight}`;
+              const nbCacheKey = `nb_${localDateStr()}_${dailyKcal}_${trainingSessions.length}_${Object.keys(dailyActivity).length}_${activitySum}_${bmr}_${bodyWeight}`;
               const nbCacheRaw = typeof window !== 'undefined' ? localStorage.getItem('nb_cache') : null;
               const nbCache = nbCacheRaw ? JSON.parse(nbCacheRaw) : null;
               let dailyBurn: number, dailyTrainingAvg: number, dailyNeat: number, activitySource: string;
@@ -484,7 +507,7 @@ export default function Dashboard() {
 
               const weekSessions = trainingSessions.filter(s => {
                 const d = new Date(); d.setDate(d.getDate() - 6);
-                return s.date >= d.toISOString().split('T')[0];
+                return s.date >= localDateStr(d);
               });
               // Protein target: use user-set override if available (Target row on
               // Nutrition page), else fall back to bodyweight × 2.25
@@ -1181,7 +1204,7 @@ export default function Dashboard() {
           })()}
 
           {/* Insulin bolus calculator — sits directly below glucose */}
-          <InsulinCard glucose={glucose} nutritionPlan={nutritionPlan} nowTs={nowTs}
+          <InsulinCard glucose={glucose} nutritionPlan={nutritionPlan} nowTs={nowTs} onRefresh={onInsulinRefresh}
             lastSleepScore={(() => {
               // Most recent night's score, only if it's last night (≤~1.5 days old),
               // so the sleep sensitivity modifier reflects TODAY, not a stale night.
@@ -1203,7 +1226,7 @@ export default function Dashboard() {
           {(() => {
             // ONLY use last night's data. If the ring wasn't worn last night,
             // don't fall back to older data — that would misrepresent current state.
-            const todayStr2 = new Date().toISOString().split('T')[0];
+            const todayStr2 = localDateStr();
             const lastNight = sleepData.find(d => d.day === todayStr2);
 
             // Baselines computed from past 14 days (excluding the most recent night,

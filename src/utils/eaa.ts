@@ -64,9 +64,14 @@ export interface CustomFood {
   eaa: EAAProfile;
 }
 
+// Parsed once and reused: this is called for every food lookup, thousands of
+// times per render of the Nutrition page. Reset wherever the stored list changes.
+let customFoodsCache: Record<string, CustomFood> | null = null;
 export function getCustomFoods(): Record<string, CustomFood> {
   if (typeof window === 'undefined') return {};
-  try { return JSON.parse(localStorage.getItem('custom_foods') || '{}'); } catch { return {}; }
+  if (customFoodsCache) return customFoodsCache;
+  try { customFoodsCache = JSON.parse(localStorage.getItem('custom_foods') || '{}') || {}; } catch { customFoodsCache = {}; }
+  return customFoodsCache!;
 }
 
 export async function loadCustomFoodsFromFirestore(): Promise<void> {
@@ -74,15 +79,16 @@ export async function loadCustomFoodsFromFirestore(): Promise<void> {
   try {
     const { getSetting } = await import('@/utils/storage');
     const v = await getSetting('custom_foods');
-    if (v) localStorage.setItem('custom_foods', v);
+    if (v) { localStorage.setItem('custom_foods', v); customFoodsCache = null; }
   } catch {}
 }
 
 export function saveCustomFood(food: CustomFood) {
-  const all = getCustomFoods();
+  const all = { ...getCustomFoods() };
   all[food.name.toLowerCase().trim()] = food;
   const json = JSON.stringify(all);
   localStorage.setItem('custom_foods', json);
+  customFoodsCache = null;
   // Sync to Firestore
   import('@/utils/storage').then(({ saveSetting }) => saveSetting('custom_foods', json)).catch(() => {});
 }
@@ -915,18 +921,20 @@ export function calcGroupedEAA(
       if (a.length === 0 || b.length === 0) continue;
       const gA = buildGroup(a);
       const gB = buildGroup(b);
-      if (!gA || !gB) continue;
-      // Protein-weighted NNU across both groups.
+      // A side that needs no supplement (null) is a valid side with nothing
+      // added — skipping those splits made "2 auto" report "no supplement
+      // needed" whenever only one meal was short.
+      if (!gA && !gB) continue;
+      // Protein-weighted NNU across both sides.
       let totalProt = 0, weighted = 0;
-      for (const g of [gA, gB]) {
-        // weight by total protein across the group's meals (proxy: supplement counts × meal protein)
-        for (const idx of g.mealIndices) {
+      for (const [idxs, g] of [[a, gA], [b, gB]] as [number[], SupplementGroup | null][]) {
+        for (const idx of idxs) {
           const r = calcNNU(meals[idx]);
           if (!r) continue;
           totalProt += r.totalProtein;
-          // Per-meal NNU with this group's supplement
+          // Per-meal NNU with this side's supplement (none if the side needs none)
           const p = { ...r.profile };
-          for (const s of g.supplement.perMeal) p[s.aa] += s.mg;
+          for (const s of g?.supplement.perMeal ?? []) p[s.aa] += s.mg;
           const t = EAA_ORDER.reduce((sum, aa) => sum + p[aa], 0);
           let minR = Infinity;
           for (const aa of EAA_ORDER) { const x = (p[aa] / t * 100) / MAP[aa]; if (x < minR) minR = x; }
@@ -934,7 +942,7 @@ export function calcGroupedEAA(
         }
       }
       const score = totalProt > 0 ? weighted / totalProt : 0;
-      if (!best || score > best.nnu) best = { groups: [gA, gB], nnu: score };
+      if (!best || score > best.nnu) best = { groups: [gA, gB].filter((g): g is SupplementGroup => !!g), nnu: score };
     }
     return best?.groups ?? [];
   }

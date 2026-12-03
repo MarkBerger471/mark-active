@@ -140,6 +140,16 @@ export async function addPendingSync(entry: Omit<PendingSyncEntry, 'id'>) {
   await db.add('pendingSync', entry);
 }
 
+export async function putPendingSync(entry: PendingSyncEntry & { nextTry?: number }) {
+  const db = await getDB();
+  await db.put('pendingSync', entry);
+}
+
+export async function putPendingPhoto(entry: PendingPhotoEntry & { nextTry?: number }) {
+  const db = await getDB();
+  await db.put('pendingPhotos', entry);
+}
+
 export async function getAllPendingSync(): Promise<PendingSyncEntry[]> {
   const db = await getDB();
   return db.getAll('pendingSync');

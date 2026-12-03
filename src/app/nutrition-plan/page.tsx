@@ -5,6 +5,8 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useState, useCallback, useRef } from 'react';
 import Navigation from '@/components/Navigation';
 import { getNutritionPlan, saveNutritionPlan, getDefaultNutritionPlan, getSetting, getSettingRemote, saveSetting, nutritionPlanExistsRemotely, getMeasurements } from '@/utils/storage';
+import { localDateStr } from '@/utils/dates';
+import { aiFetch } from '@/utils/aiFetch';
 import { NutritionPlan, NutritionPlanVersion, DayPlan, NutritionMeal, FoodItem, Measurement } from '@/types';
 import { calcNNU, optimizeMeal, calcDailyEAA, calcGroupedEAA, calcIndividualSupplement, autoOptimize, EAA_ORDER, EAA_NAMES, MAP, TARGET_NNU, ALL_OPTIMIZER_FOODS, DEFAULT_OPTIMIZER_FOODS, isKnownFood, saveCustomFood, getCustomFoods, type AutoOptimizeResult, type SupplementGroup } from '@/utils/eaa';
 
@@ -31,7 +33,7 @@ function deriveGroupingParams(
   return { groupCount: 2 };
 }
 import { FOODS } from '@/utils/foods';
-import { calcDerivedTDEE, calcWeeklyIntake, calcRecommendedMacros } from '@/utils/calories';
+import { calcWeeklyIntake, calcRecommendedMacros, headlineTDEE } from '@/utils/calories';
 
 type Phase = 'bulking' | 'cutting';
 
@@ -452,7 +454,7 @@ function MealCard({ meal, allowedFoods, onSaveOptimized, avgTargets, dailyEAAPer
   const lookupUnknownFood = async (foodName: string) => {
     setLookingUp(foodName);
     try {
-      const res = await fetch('/api/food-lookup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ food: foodName }) });
+      const res = await aiFetch('/api/food-lookup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ food: foodName }) });
       const data = await res.json();
       if (!res.ok) { console.error('Food lookup error:', data.error); setLookingUp(null); return; }
       saveCustomFood({ name: data.name || foodName.toLowerCase(), kcal: data.kcal, protein: data.protein, carbs: data.carbs, fat: data.fat, eaa: data.eaa });
@@ -822,7 +824,7 @@ function AutoOptimizePanel({ plan, allowedFoods, persist }: { plan: NutritionPla
     if (!result) return;
 
     // Save current plan to history first (protection)
-    const archived = { ...plan.current, endDate: new Date().toISOString().split('T')[0] };
+    const archived = { ...plan.current, endDate: localDateStr() };
     const newHistory = [archived, ...(plan.history || [])];
 
     // Save per-meal backups for undo (localStorage)
@@ -864,7 +866,7 @@ function AutoOptimizePanel({ plan, allowedFoods, persist }: { plan: NutritionPla
       current: {
         ...plan.current,
         id: Date.now().toString(),
-        startDate: new Date().toISOString().split('T')[0],
+        startDate: localDateStr(),
         trainingDay: { ...plan.current.trainingDay, meals: newMeals, macros: newMacros },
       },
       history: newHistory,
@@ -1352,6 +1354,10 @@ function DailyEAAPanel({ plan, allowedFoods, groupMode, setGroupMode, manualGrou
   useEffect(() => {
     const sig = JSON.stringify({ d: aggregatedTotalPerDay, m: groupMode, w: woSupplement?.totalMg });
     if (sig === persistKey.current) return;
+    // First run = the page just opened. Mirror to localStorage, but don't
+    // write to Firestore: nothing was changed, and stored values must not be
+    // recomputed and overwritten just by opening the page.
+    const opened = persistKey.current === '';
     persistKey.current = sig;
     try {
       const eaaGStr = String(aggregatedTotalPerDay / 1000);
@@ -1362,6 +1368,7 @@ function DailyEAAPanel({ plan, allowedFoods, groupMode, setGroupMode, manualGrou
       localStorage.setItem('eaa_per_meal', JSON.stringify(daily?.perMeal || []));
       localStorage.setItem('eaa_wo_supplement', JSON.stringify(woSupplement));
       localStorage.setItem('eaa_groups', JSON.stringify(groups));
+      if (opened) return;
       saveSetting('eaa_g_per_day', eaaGStr);
       saveSetting('eaa_per_meal', JSON.stringify(daily?.perMeal || []));
       saveSetting('eaa_wo_supplement', JSON.stringify(woSupplement));
@@ -1948,7 +1955,7 @@ function DayPlanView({ dayPlan, title, color, editing, onStartEdit, onSave, onCa
             // suppByMealName + eaaG already account for groupCount — they were
             // computed earlier in DayPlanView from calcGroupedEAA.
             const supplementGramsPerMeal = liveMainMealNames.length > 0
-              ? Math.round(eaaG / liveMainMealNames.length * 100) / 10
+              ? Math.round(eaaG / liveMainMealNames.length * 10) / 10
               : 0;
 
             // Compute per-meal NNU (food-only and with-EAA) across ALL real meals
@@ -2423,19 +2430,20 @@ export default function NutritionPlanPage() {
     // put in state, so a device that didn't make the choice itself started
     // every visit from the default mix (wrong NNU, e.g. 90.2%) and then jumped
     // to the real one (93%) once Firestore answered.
-    getSettingRemote('eaa_group_mode').then(v => {
-      if (v === '1' || v === '2-auto' || v === '2-manual' || v === 'per-meal') {
-        setEaaGroupModeState(v);
-        try { localStorage.setItem('eaa_group_mode', v); } catch {}
+    // Both in one step, groups first: applying the mode alone let the seeding
+    // effect run with an empty assignment and overwrite the saved one.
+    Promise.all([getSettingRemote('eaa_group_mode'), getSettingRemote('eaa_manual_groups')]).then(([mode, groups]) => {
+      if (groups) {
+        try {
+          setEaaManualGroupsState(JSON.parse(groups));
+          localStorage.setItem('eaa_manual_groups', groups);
+        } catch {}
       }
-    });
-    getSettingRemote('eaa_manual_groups').then(v => {
-      if (!v) return;
-      try {
-        setEaaManualGroupsState(JSON.parse(v));
-        localStorage.setItem('eaa_manual_groups', v);
-      } catch {}
-    });
+      if (mode === '1' || mode === '2-auto' || mode === '2-manual' || mode === 'per-meal') {
+        setEaaGroupModeState(mode);
+        try { localStorage.setItem('eaa_group_mode', mode); } catch {}
+      }
+    }).catch(() => {});
   }, []);
   // Always pull latest from Firestore on mount (was only loading if localStorage
   // was empty — so a stale cached list on one device would override the real
@@ -2488,8 +2496,11 @@ export default function NutritionPlanPage() {
           const defaultVersion = getDefaultNutritionPlan();
           const newPlan: NutritionPlan = { current: defaultVersion, history: [] };
           setPlan(newPlan);
+          // Save the default ONLY when Firestore positively has no plan. If it
+          // couldn't be checked (offline, read failed) keep the default on
+          // screen only — saving it would overwrite the real plan and history.
           const remoteExists = await nutritionPlanExistsRemotely();
-          if (!remoteExists) {
+          if (remoteExists === false) {
             await saveNutritionPlan(newPlan);
           }
         }
@@ -2576,14 +2587,14 @@ export default function NutritionPlanPage() {
     // Archive current version
     const archivedVersion: NutritionPlanVersion = {
       ...plan.current,
-      endDate: new Date().toISOString().split('T')[0],
+      endDate: localDateStr(),
     };
 
     // Create new version
     const newVersion: NutritionPlanVersion = {
       ...plan.current,
       id: Date.now().toString(),
-      startDate: new Date().toISOString().split('T')[0],
+      startDate: localDateStr(),
       endDate: undefined,
     };
 
@@ -2647,9 +2658,11 @@ export default function NutritionPlanPage() {
   const eaaTotalMg = liveEAAGroups.reduce((s, g) => s + g.supplement.totalPerDay, 0);
   const eaaDailyKcal = Math.round(eaaTotalMg * 4 / 1000);
   const dailyPlanKcal = foodSum.kcal + eaaDailyKcal;
-  const wkIntake = calcWeeklyIntake(dailyPlanKcal, plan.current.trainingDay.meals).weeklyAvgKcal;
-  const derived = measurements.length >= 2 ? calcDerivedTDEE(measurements, wkIntake, 28) : null;
-  const recommended = (latestWeight && derived) ? calcRecommendedMacros(latestWeight, derived.tdee, phase) : null;
+  // Same TDEE as the Home screen (same intake figure, window and model), so
+  // "Recommended" here can't disagree with the number shown there.
+  const wkIntake = calcWeeklyIntake(plan.current.trainingDay.macros?.kcal || dailyPlanKcal, plan.current.trainingDay.meals).weeklyAvgKcal;
+  const homeTdee = headlineTDEE(measurements, wkIntake);
+  const recommended = (latestWeight && homeTdee) ? calcRecommendedMacros(latestWeight, homeTdee, phase) : null;
 
   return (
     <div className="min-h-screen">
@@ -2757,7 +2770,7 @@ export default function NutritionPlanPage() {
                         <button
                           onClick={async () => {
                             if (!confirm('Restore this version? Current plan will be saved to history.')) return;
-                            const archived = { ...plan.current, endDate: new Date().toISOString().split('T')[0] };
+                            const archived = { ...plan.current, endDate: localDateStr() };
                             await persist({
                               current: { ...version, endDate: undefined },
                               history: [archived, ...plan.history.filter((_, i) => i !== idx)],

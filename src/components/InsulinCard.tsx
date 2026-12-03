@@ -10,8 +10,8 @@ import {
 import { getInsulinSettings, saveInsulinSettings, getInsulinLog, saveInsulinLog } from '@/utils/storage';
 
 interface GlucoseState {
-  current: { value: number; valueMmol: number; trend: string; trendRaw?: number; timestamp: string; isHigh: boolean; isLow: boolean } | null;
-  history: { value: number; valueMmol: number; timestamp: string }[];
+  current: { value: number; valueMmol: number; trend: string; trendRaw?: number; timestamp: string; epoch?: number; isHigh: boolean; isLow: boolean } | null;
+  history: { value: number; valueMmol: number; timestamp: string; epoch?: number }[];
 }
 
 function mealCarbs(meal: NutritionMeal): number {
@@ -71,6 +71,10 @@ type PickerMeal = { name: string; carbs: number; hour: number | null; timed: boo
 function UnitScroller({ value, max, onChange }: { value: number; max: number; onChange: (v: number) => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const userScrolling = useRef(false);
+  // True while WE are animating the wheel to a new value: those scroll events
+  // must not be reported back as if the user had picked the numbers passed.
+  const programmatic = useRef(false);
+  const progTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const settle = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ITEM = 54;
 
@@ -78,12 +82,25 @@ function UnitScroller({ value, max, onChange }: { value: number; max: number; on
   useEffect(() => {
     const el = ref.current;
     if (!el || userScrolling.current) return;
+    if (Math.abs(el.scrollLeft - value * ITEM) < 2) return;
+    programmatic.current = true;
+    if (progTimer.current) clearTimeout(progTimer.current);
+    progTimer.current = setTimeout(() => { programmatic.current = false; }, 700);
     el.scrollTo({ left: value * ITEM, behavior: 'smooth' });
   }, [value]);
+  useEffect(() => () => {
+    if (progTimer.current) clearTimeout(progTimer.current);
+    if (settle.current) clearTimeout(settle.current);
+  }, []);
 
   const onScroll = () => {
     const el = ref.current;
     if (!el) return;
+    if (programmatic.current) {
+      if (progTimer.current) clearTimeout(progTimer.current);
+      progTimer.current = setTimeout(() => { programmatic.current = false; }, 160);
+      return;
+    }
     userScrolling.current = true;
     const idx = Math.max(0, Math.min(max, Math.round(el.scrollLeft / ITEM)));
     if (idx !== value) onChange(idx);
@@ -100,6 +117,8 @@ function UnitScroller({ value, max, onChange }: { value: number; max: number; on
       <div className="pointer-events-none absolute inset-y-0 left-0 z-20 w-12 bg-gradient-to-r from-[#12122a] to-transparent" />
       <div className="pointer-events-none absolute inset-y-0 right-0 z-20 w-12 bg-gradient-to-l from-[#12122a] to-transparent" />
       <div ref={ref} onScroll={onScroll}
+        onTouchStart={() => { programmatic.current = false; }}
+        onPointerDown={() => { programmatic.current = false; }}
         className="relative z-10 flex overflow-x-auto snap-x snap-mandatory [&::-webkit-scrollbar]:hidden"
         style={{ scrollbarWidth: 'none' }}>
         <div style={{ minWidth: `calc(50% - ${ITEM / 2}px)` }} className="shrink-0" />
@@ -114,7 +133,35 @@ function UnitScroller({ value, max, onChange }: { value: number; max: number; on
   );
 }
 
-export default function InsulinCard({ glucose, nutritionPlan, nowTs, lastSleepScore }: { glucose: GlucoseState | null; nutritionPlan: NutritionPlan | null; nowTs: number; lastSleepScore?: number }) {
+// Setup number field. Edits stay in a local text draft and are only committed
+// on blur, and only when the value is a finite number inside [min, max] —
+// otherwise the field snaps back. (Committing every keystroke turned a
+// half-typed or cleared ICR into 0, i.e. a max-dose proposal, and made
+// decimals impossible to type.)
+function NumField({ value, min, max, onCommit, className }: { value: number; min: number; max: number; onCommit: (v: number) => void; className: string }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <input type="text" inputMode="decimal" className={className}
+      value={draft ?? String(value)}
+      onFocus={e => { setDraft(String(value)); const el = e.currentTarget; setTimeout(() => { try { el.select(); } catch {} }, 0); }}
+      onChange={e => setDraft(e.target.value)}
+      onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+      onBlur={() => {
+        const v = parseFloat((draft ?? '').replace(',', '.'));
+        if (isFinite(v) && v >= min && v <= max && v !== value) onCommit(v);
+        setDraft(null);
+      }} />
+  );
+}
+
+// Allowed range per setup field (inclusive).
+const SETUP_BOUNDS: Record<string, [number, number]> = {
+  icrMorning: [1, 100], icrEvening: [1, 100], isfMorning: [5, 300], isfEvening: [5, 300],
+  cutoverHour: [0, 23], maxDose: [1, 50], targetLow: [50, 150], targetMid: [60, 200], targetHigh: [70, 300],
+  diaHours: [2, 8], checkAfterHours: [1, 8],
+};
+
+export default function InsulinCard({ glucose, nutritionPlan, nowTs, lastSleepScore, onRefresh }: { glucose: GlucoseState | null; nutritionPlan: NutritionPlan | null; nowTs: number; lastSleepScore?: number; onRefresh?: () => Promise<unknown> }) {
   const [settings, setSettings] = useState<InsulinSettings | null>(null);
   const [log, setLog] = useState<InsulinEvent[]>([]);
   const [selectedMeal, setSelectedMeal] = useState<string>('');
@@ -132,11 +179,14 @@ export default function InsulinCard({ glucose, nutritionPlan, nowTs, lastSleepSc
   const [nightHist, setNightHist] = useState<{ nights: number; lows: number } | null>(null);
 
   // Refresh with optical feedback: spin the icon + flash for ~700ms.
+  // Actually re-fetches glucose and advances the clock (via the parent); the
+  // icon spins until the fetch is back, at least 700ms.
   const doRefresh = useCallback(() => {
     setRefreshTick(t => t + 1);
     setRefreshing(true);
-    setTimeout(() => setRefreshing(false), 700);
-  }, []);
+    const minSpin = new Promise(r => setTimeout(r, 700));
+    Promise.all([minSpin, Promise.resolve(onRefresh?.()).catch(() => {})]).then(() => setRefreshing(false));
+  }, [onRefresh]);
 
   useEffect(() => {
     getInsulinSettings().then(setSettings);
@@ -156,7 +206,7 @@ export default function InsulinCard({ glucose, nutritionPlan, nowTs, lastSleepSc
     const hist = glucose.history;
     const nearestAt = (targetMs: number): number | null => {
       let best: number | null = null, bestDiff = Infinity;
-      for (const h of hist) { const diff = Math.abs(new Date(h.timestamp).getTime() - targetMs); if (diff < bestDiff) { bestDiff = diff; best = h.value; } }
+      for (const h of hist) { const diff = Math.abs((h.epoch ?? new Date(h.timestamp).getTime()) - targetMs); if (diff < bestDiff) { bestDiff = diff; best = h.value; } }
       return bestDiff <= 30 * 60000 ? best : null;
     };
     const next = log.map(e => {
@@ -265,7 +315,7 @@ export default function InsulinCard({ glucose, nutritionPlan, nowTs, lastSleepSc
   const proposal = useMemo(() => {
     if (!effectiveSettings || !glucose?.current || !meal) return null;
     const gc = glucose.current;
-    const ageMin = (nowTs - new Date(gc.timestamp).getTime()) / 60000;
+    const ageMin = (nowTs - (gc.epoch ?? new Date(gc.timestamp).getTime())) / 60000;
     const rescueInLastHour = rescues.some(r => nowTs - new Date(r.timestamp).getTime() < 3600000);
     // Per-meal learned ICR overrides the pooled block ICR for THIS meal.
     let s = effectiveSettings;
@@ -280,13 +330,23 @@ export default function InsulinCard({ glucose, nutritionPlan, nowTs, lastSleepSc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectiveSettings, glucose, meal, doses, rescues, nowTs, refreshTick, mealLearned, lastSleepScore]);
 
-  useEffect(() => { if (proposal) setActualUnits(proposal.proposed); }, [proposal?.proposed, selectedMeal]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The wheel follows the proposal only until you pick a value yourself. After
+  // that a glucose tick or IOB decay must not snap it to a different number
+  // just before you tap Log. Picking another meal (or logging) releases it.
+  const unitsTouched = useRef(false);
+  const touchedMeal = useRef('');
+  useEffect(() => {
+    if (touchedMeal.current !== selectedMeal) { touchedMeal.current = selectedMeal; unitsTouched.current = false; }
+    if (proposal && !unitsTouched.current) setActualUnits(proposal.proposed);
+  }, [proposal?.proposed, selectedMeal]); // eslint-disable-line react-hooks/exhaustive-deps
+  const pickUnits = useCallback((v: number) => { unitsTouched.current = true; setActualUnits(v); }, []);
 
   const iob = settings ? calcIOB(doses, now, settings.diaHours) : 0;
 
   // Bedtime nocturnal-low forecast (evening only). Pull a recent base rate once:
   // fraction of the last ~8 nights (00:00–06:00 local) that saw a sub-70 reading.
-  const isEvening = new Date(nowTs).getHours() >= 20;
+  const eveningHour = new Date(nowTs).getHours();
+  const isEvening = eveningHour >= 20 || eveningHour < 4;
   useEffect(() => {
     if (!isEvening || nightHist) return;
     let cancelled = false;
@@ -342,8 +402,15 @@ export default function InsulinCard({ glucose, nutritionPlan, nowTs, lastSleepSc
     : bolusSource === 'plan' ? planBolus : 0;
   const tddCheck = settings ? tddSanityCheck(settings, effectiveBolus) : null;
 
+  const savingDose = useRef(false);
   const saveDose = useCallback(async () => {
     if (!settings || !glucose?.current || !meal || !proposal) return;
+    // One tap = one dose. A second tap landed on the auto-advanced next meal
+    // and logged a phantom dose for it.
+    if (savingDose.current || !isFinite(actualUnits)) return;
+    savingDose.current = true;
+    setTimeout(() => { savingDose.current = false; }, 1800);
+    unitsTouched.current = false;
     const gc = glucose.current;
     const dose: InsulinDose = {
       id: uid('d'), kind: 'dose', timestamp: new Date().toISOString(), mealName: meal.name, mealCarbs: meal.carbs,
@@ -351,8 +418,8 @@ export default function InsulinCard({ glucose, nutritionPlan, nowTs, lastSleepSc
       proposedUnits: proposal.proposed, actualUnits, breakdown: proposal.breakdown,
     };
     const next = [dose, ...log];
-    setLog(next); await saveInsulinLog(next);
-    setSaved(true); setTimeout(() => setSaved(false), 1800);
+    setLog(next); setSaved(true); setTimeout(() => setSaved(false), 1800);
+    await saveInsulinLog(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings, glucose, meal, proposal, actualUnits, log, nowTs]);
 
@@ -377,11 +444,27 @@ export default function InsulinCard({ glucose, nutritionPlan, nowTs, lastSleepSc
     if (!editId) return;
     const ts = editTime ? new Date(editTime).toISOString() : undefined;
     const next = log
-      .map(e => (e.id === editId && e.kind === 'dose')
-        ? { ...e, mealName: editMeal, actualUnits: editUnits, ...(ts ? { timestamp: ts } : {}) } : e)
+      .map(e => {
+        if (e.id !== editId || e.kind !== 'dose') return e;
+        const out: InsulinDose = { ...e, mealName: editMeal, actualUnits: isFinite(editUnits) && editUnits >= 0 ? editUnits : e.actualUnits };
+        // Relabelled: carbs follow the new meal (0 for a correction), so the
+        // entry is learned from as what it now is.
+        if (editMeal !== e.mealName) {
+          const m = meals.find(x => x.name === editMeal);
+          if (m) out.mealCarbs = m.carbs;
+        }
+        // Time moved: the old 3h outcome belongs to the old time — drop it so it
+        // is re-verified, and re-derive the AM/PM block.
+        if (ts && toLocalInput(e.timestamp) !== editTime) {
+          out.timestamp = ts;
+          delete out.verify;
+          if (settings) out.block = timeBlock(new Date(ts), settings.cutoverHour);
+        }
+        return out;
+      })
       .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
     setLog(next); await saveInsulinLog(next); setEditId(null);
-  }, [editId, editMeal, editUnits, editTime, log]);
+  }, [editId, editMeal, editUnits, editTime, log, meals, settings]);
 
   // Reliable select-all on focus (iOS number inputs ignore .select(); text does).
   const selectAll = (el: HTMLInputElement) => setTimeout(() => { try { el.select(); } catch {} }, 0);
@@ -475,8 +558,8 @@ export default function InsulinCard({ glucose, nutritionPlan, nowTs, lastSleepSc
               ] as [string, keyof InsulinSettings][]).map(([label, key]) => (
                 <label key={key} className="flex items-center justify-between gap-1 text-white/40">
                   <span className="truncate">{label}</span>
-                  <input type="text" inputMode="decimal" value={settings[key] as number} onFocus={e => selectAll(e.currentTarget)}
-                    onChange={e => updateSetting({ [key]: parseFloat(e.target.value) || 0 } as Partial<InsulinSettings>)}
+                  <NumField value={settings[key] as number} min={SETUP_BOUNDS[key][0]} max={SETUP_BOUNDS[key][1]}
+                    onCommit={v => updateSetting({ [key]: v } as Partial<InsulinSettings>)}
                     className="w-11 rounded bg-white/5 px-1.5 py-0.5 text-right font-mono tabular-nums text-white/80 no-spinners border border-white/5 focus:border-cyan-400/40 outline-none" />
                 </label>
               ))}
@@ -487,14 +570,14 @@ export default function InsulinCard({ glucose, nutritionPlan, nowTs, lastSleepSc
               <div className="flex items-center gap-4 flex-wrap">
                 <label className="flex items-center gap-2 text-white/50">
                   <span>Basal u/day</span>
-                  <input type="text" inputMode="decimal" value={settings.basalDose || 0} onFocus={e => selectAll(e.currentTarget)}
-                    onChange={e => updateSetting({ basalDose: parseFloat(e.target.value) || 0 })}
+                  <NumField value={settings.basalDose || 0} min={0} max={200}
+                    onCommit={v => updateSetting({ basalDose: v })}
                     className="w-14 rounded bg-white/5 px-1.5 py-0.5 text-right font-mono tabular-nums text-white/80 no-spinners border border-white/5 focus:border-cyan-400/40 outline-none" />
                 </label>
                 <label className="flex items-center gap-2 text-white/50">
                   <span>Bolus u/day</span>
-                  <input type="text" inputMode="decimal" value={settings.typicalBolus || 0} onFocus={e => selectAll(e.currentTarget)}
-                    onChange={e => updateSetting({ typicalBolus: parseFloat(e.target.value) || 0 })}
+                  <NumField value={settings.typicalBolus || 0} min={0} max={200}
+                    onCommit={v => updateSetting({ typicalBolus: v })}
                     className="w-14 rounded bg-white/5 px-1.5 py-0.5 text-right font-mono tabular-nums text-white/80 no-spinners border border-white/5 focus:border-cyan-400/40 outline-none" />
                 </label>
                 {tddCheck && <span className="text-white/30 ml-auto">TDD ~{tddCheck.tdd.toFixed(0)}u · basal {tddCheck.basalPct.toFixed(0)}%</span>}
@@ -611,12 +694,12 @@ export default function InsulinCard({ glucose, nutritionPlan, nowTs, lastSleepSc
               {!locked && (
                 <div className="mt-2 text-[9px] text-white/30">
                   {proposal.block}
-                  {proposal.breakdown.carbBolus > 0 ? ` · carb ${Math.round(proposal.breakdown.carbBolus)}u` : ''}
-                  {proposal.breakdown.correctionBolus > 0 ? ` + corr ${Math.round(proposal.breakdown.correctionBolus)}u` : ''}
-                  {proposal.breakdown.correctionBolus < 0 ? ` − low ${Math.abs(Math.round(proposal.breakdown.correctionBolus))}u` : ''}
+                  {proposal.breakdown.carbBolus > 0 ? ` · carb ${proposal.breakdown.carbBolus}u` : ''}
+                  {proposal.breakdown.correctionBolus > 0 ? ` + corr ${proposal.breakdown.correctionBolus}u` : ''}
+                  {proposal.breakdown.correctionBolus < 0 ? ` − low ${Math.abs(proposal.breakdown.correctionBolus)}u` : ''}
                   {proposal.breakdown.carbBolus === 0 && proposal.breakdown.correctionBolus === 0 ? ' · nothing to dose' : ''}
                   {proposal.breakdown.trendAdjPct !== 0 ? ` · trend ${proposal.breakdown.trendAdjPct > 0 ? '+' : ''}${proposal.breakdown.trendAdjPct}%` : ''}
-                  {proposal.breakdown.iob > 0 ? ` · −${Math.round(proposal.breakdown.iob)}u IOB` : ''}
+                  {proposal.breakdown.iob > 0 ? ` · −${proposal.breakdown.iob}u IOB` : ''}
                   {proposal.breakdown.sensitivityFactor < 1 ? ` · sleep −${Math.round((1 - proposal.breakdown.sensitivityFactor) * 100)}%` : ''}
                   {` · ICR ${proposal.breakdown.icr} · ISF ${proposal.breakdown.isf}`}
                 </div>
@@ -673,12 +756,12 @@ export default function InsulinCard({ glucose, nutritionPlan, nowTs, lastSleepSc
             {/* ACTUAL — big scroller */}
             <div className="mt-3 rounded-2xl border border-white/[0.06] bg-black/20 pt-2 pb-1">
               <div className="text-center text-[10px] uppercase tracking-wider text-white/35">Units given — scroll to set</div>
-              <UnitScroller value={actualUnits} max={settings.maxDose + 5} onChange={setActualUnits} />
+              <UnitScroller value={actualUnits} max={settings.maxDose + 5} onChange={pickUnits} />
             </div>
 
             {/* Big log button */}
-            <button onClick={saveDose} disabled={locked && actualUnits === 0}
-              className={`mt-3 w-full rounded-2xl py-4 text-base font-bold tracking-wide transition-all disabled:opacity-40 ${saved ? 'bg-green-500/20 text-green-300 border border-green-400/40' : 'text-white shadow-[0_6px_24px_rgba(34,211,238,0.25)] bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500'}`}>
+            <button onClick={saveDose} disabled={saved || (locked && actualUnits === 0)}
+              className={`mt-3 w-full rounded-2xl py-4 text-base font-bold tracking-wide transition-all ${saved ? '' : 'disabled:opacity-40'} ${saved ? 'bg-green-500/20 text-green-300 border border-green-400/40' : 'text-white shadow-[0_6px_24px_rgba(34,211,238,0.25)] bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500'}`}>
               {saved ? '✓  Dose logged' : `Log ${actualUnits} units`}
             </button>
           </>
@@ -686,7 +769,7 @@ export default function InsulinCard({ glucose, nutritionPlan, nowTs, lastSleepSc
 
         {/* Compact footer */}
         <div className="mt-3 flex items-center justify-between gap-2 text-[10px] text-white/30">
-          <span>IOB <strong className="text-white/55">{Math.round(iob)}u</strong></span>
+          <span>IOB <strong className="text-white/55">{iob}u</strong></span>
           <div className="flex items-center gap-1">
             <span className="text-white/25">low? rescue</span>
             <input type="number" value={rescueCarbs} onChange={e => setRescueCarbs(e.target.value)} placeholder="g"
